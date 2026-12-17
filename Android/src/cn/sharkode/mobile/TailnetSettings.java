@@ -175,6 +175,8 @@ final class TailnetSettings {
         TextView ipv6=sheet.action(info,"IPv6 地址    —",0xff171719,()->{});
         TextView device=sheet.action(info,"设备名称    —",0xff171719,()->{});
         TextView expiry=sheet.action(info,"到期时间    —",0xff171719,()->{});
+        TextView magic=sheet.action(info,"MagicDNS 域名    —",0xff171719,()->{});
+        LinearLayout routing=sheet.group();
         LinearLayout login=sheet.group();
         LinearLayout actions=sheet.group();
         sheet.action(actions,"退出登录并移除节点",0xffb63c34,()->StationSheet.confirm(app,"退出内置 Tailscale？","将停止内嵌节点并清除本机保存的节点状态，下次需要重新登录。正在使用内置 Tailscale 的连接会回退到其他线路。","退出登录",true,()->logout(app),null));
@@ -183,7 +185,15 @@ final class TailnetSettings {
         TextView tip=app.text("",13);tip.setGravity(Gravity.START);tip.setPadding(app.dp(16),app.dp(12),app.dp(16),app.dp(16));
         sheet.body.addView(tip);
         final boolean[] syncing={false};
+        final boolean[] routeSyncing={false};
+        final boolean[] lanSyncing={false};
         final Runnable[] renderRef=new Runnable[1];
+        final TextView exitRow=sheet.action(routing,"Exit Node    未选择",0xff171719,()->chooseExitNode(app,renderRef[0]));
+        final Switch lanToggle=sheet.toggle(routing,"允许访问 Exit Node 局域网",false);
+        final Switch routesToggle=sheet.toggle(routing,"接受子网路由",false);
+        final TextView routesRow=sheet.action(routing,"已学习子网路由    未开启",0xff171719,()->showRoutes(app));
+        sheet.action(routing,"查看 tailnet 设备",0xff171719,()->showDevices(app));
+        sheet.action(routing,"解析 MagicDNS 名称",0xff171719,()->askResolveName(app));
         final TextView openRow=sheet.action(login,"在浏览器中打开登录链接",0xff1476d9,()->openLogin(app));
         final TextView copyRow=sheet.action(login,"复制登录链接",0xff171719,()->copyLogin(app));
         final TextView keyRow=sheet.action(login,"使用 Auth Key 登录",0xff171719,()->askAuthKey(app,renderRef[0]));
@@ -211,6 +221,19 @@ final class TailnetSettings {
                 String expires=status.optString("keyExpiry");
                 String expiryText=status.optBoolean("expired")?"已过期，请重新登录":expires.isEmpty()?"—":expires.length()>=10?expires.substring(0,10):expires;
                 expiry.setVisibility(on?View.VISIBLE:View.GONE);expiry.setText("到期时间    "+expiryText);
+                String suffix=status.optString("magicDnsSuffix");
+                magic.setText("MagicDNS 域名    "+(suffix.isEmpty()?"—":suffix));
+                boolean connected=on&&"Running".equals(stateValue);
+                routing.setVisibility(connected?View.VISIBLE:View.GONE);
+                String exitId=status.optString("exitNodeId"),exitName=status.optString("exitNodeName");
+                exitRow.setText("Exit Node    "+(exitId.isEmpty()?"未选择":exitName.isEmpty()?exitId:exitName));
+                boolean hasExit=!exitId.isEmpty();
+                lanToggle.setEnabled(hasExit);lanToggle.setAlpha(hasExit?1f:.45f);
+                if(!routeSyncing[0]){routeSyncing[0]=true;routesToggle.setChecked(status.optBoolean("acceptRoutes"));routeSyncing[0]=false;}
+                if(!lanSyncing[0]){lanSyncing[0]=true;lanToggle.setChecked(hasExit&&status.optBoolean("exitNodeAllowLan"));lanSyncing[0]=false;}
+                JSONArray routes=status.optJSONArray("subnetRoutes");
+                int routeCount=routes==null?0:routes.length();
+                routesRow.setText("已学习子网路由    "+(status.optBoolean("acceptRoutes")?routeCount+" 条":"未开启"));
                 openRow.setVisibility(hasLink?View.VISIBLE:View.GONE);
                 copyRow.setVisibility(hasLink?View.VISIBLE:View.GONE);
                 keyRow.setVisibility(needsLogin?View.VISIBLE:View.GONE);
@@ -233,6 +256,40 @@ final class TailnetSettings {
             }
         };
         renderRef[0]=render;
+        routesToggle.setOnCheckedChangeListener((v,checked)->{
+            if(routeSyncing[0])return;
+            routeSyncing[0]=true;
+            worker.execute(()->{
+                String failure="";
+                try{Peer.setTailnetAcceptRoutes(checked);}catch(Exception e){failure=cleanError(e,"无法更新子网路由设置");}
+                final String error=failure;
+                app.main.post(()->{
+                    routeSyncing[0]=false;
+                    if(!error.isEmpty()){
+                        routeSyncing[0]=true;routesToggle.setChecked(!checked);routeSyncing[0]=false;
+                        Toast.makeText(app,error,Toast.LENGTH_LONG).show();
+                    }else Toast.makeText(app,checked?"已开启子网路由":"已停止接受子网路由",Toast.LENGTH_SHORT).show();
+                    render.run();
+                });
+            });
+        });
+        lanToggle.setOnCheckedChangeListener((v,checked)->{
+            if(lanSyncing[0])return;
+            lanSyncing[0]=true;
+            worker.execute(()->{
+                String failure="";
+                try{Peer.setTailnetExitNodeAllowLan(checked);}catch(Exception e){failure=cleanError(e,"无法更新 Exit Node 局域网设置");}
+                final String error=failure;
+                app.main.post(()->{
+                    lanSyncing[0]=false;
+                    if(!error.isEmpty()){
+                        lanSyncing[0]=true;lanToggle.setChecked(!checked);lanSyncing[0]=false;
+                        Toast.makeText(app,error,Toast.LENGTH_LONG).show();
+                    }else Toast.makeText(app,checked?"允许访问 Exit Node 局域网":"已关闭 Exit Node 局域网访问",Toast.LENGTH_SHORT).show();
+                    render.run();
+                });
+            });
+        });
         toggle.setOnCheckedChangeListener((v,checked)->{
             if(syncing[0])return;
             if(checked){
@@ -345,6 +402,196 @@ final class TailnetSettings {
                 reconnect(app);
             });
         });
+    }
+
+    private static String cleanError(Exception error,String fallback){
+        String message=error==null?null:error.getMessage();
+        return message==null||message.trim().isEmpty()?fallback:message.trim();
+    }
+
+    private static void copyText(Main app,String text,String label){
+        if(text==null||text.isEmpty())return;
+        app.getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("Sharkode",text));
+        Toast.makeText(app,"已复制"+label,Toast.LENGTH_SHORT).show();
+    }
+
+    private static String firstIp(JSONObject peer){
+        JSONArray ips=peer.optJSONArray("ips");
+        if(ips==null)return "";
+        for(int i=0;i<ips.length();i++){
+            String ip=ips.optString(i,"");
+            if(!ip.isEmpty())return ip;
+        }
+        return "";
+    }
+
+    private static void chooseExitNode(Main app,Runnable after){
+        worker.execute(()->{
+            String data=null,error="";
+            try{data=Peer.tailnetPeers();}
+            catch(Exception e){error=cleanError(e,"无法读取 tailnet 设备");}
+            final String raw=data,failure=error;
+            app.main.post(()->{
+                if(!failure.isEmpty()){Toast.makeText(app,failure,Toast.LENGTH_LONG).show();return;}
+                try{
+                    JSONObject root=new JSONObject(raw);
+                    JSONArray peers=root.optJSONArray("peers");
+                    String current=root.optString("exitNodeId","");
+                    StationSheet picker=new StationSheet(app,"Exit Node");
+                    picker.navigationPage("Exit Node");
+                    LinearLayout group=picker.group();
+                    picker.action(group,"不使用 Exit Node",0xff171719,()->{picker.dismiss();setExitNode(app,"",after);});
+                    int count=0;
+                    if(peers!=null)for(int i=0;i<peers.length();i++){
+                        JSONObject peer=peers.optJSONObject(i);
+                        if(peer==null||peer.optBoolean("self")||!peer.optBoolean("exitNodeOption"))continue;
+                        String id=peer.optString("id"),name=peer.optString("name","未命名"),ip=firstIp(peer);
+                        String label=(id.equals(current)?"✓ ":"")+name+(ip.isEmpty()?"":" · "+ip)+(peer.optBoolean("online")?"":" · 离线");
+                        picker.action(group,label,0xff171719,()->{picker.dismiss();setExitNode(app,id,after);});
+                        count++;
+                    }
+                    if(count==0){
+                        TextView hint=app.text("当前 tailnet 没有已批准为 Exit Node 的设备。请在 tailnet 管理后台为设备开启 Exit Node 并完成审批。",13);
+                        hint.setGravity(Gravity.START);hint.setPadding(app.dp(16),app.dp(12),app.dp(16),app.dp(16));
+                        picker.body.addView(hint);
+                    }
+                    picker.show();
+                }catch(Exception e){Toast.makeText(app,cleanError(e,"设备列表格式错误"),Toast.LENGTH_LONG).show();}
+            });
+        });
+    }
+
+    private static void setExitNode(Main app,String id,Runnable after){
+        worker.execute(()->{
+            String failure="";
+            try{Peer.setTailnetExitNode(id);}catch(Exception e){failure=cleanError(e,"无法设置 Exit Node");}
+            final String error=failure;
+            app.main.post(()->{
+                Toast.makeText(app,error.isEmpty()?(id.isEmpty()?"已停止使用 Exit Node":"已选择 Exit Node"):error,error.isEmpty()?Toast.LENGTH_SHORT:Toast.LENGTH_LONG).show();
+                if(after!=null)after.run();
+                refreshRow(app);
+            });
+        });
+    }
+
+    private static void showDevices(Main app){
+        worker.execute(()->{
+            String data=null,error="";
+            try{data=Peer.tailnetPeers();}
+            catch(Exception e){error=cleanError(e,"无法读取 tailnet 设备");}
+            final String raw=data,failure=error;
+            app.main.post(()->{
+                if(!failure.isEmpty()){Toast.makeText(app,failure,Toast.LENGTH_LONG).show();return;}
+                try{
+                    JSONObject root=new JSONObject(raw);
+                    JSONArray peers=root.optJSONArray("peers");
+                    StationSheet sheet=new StationSheet(app,"tailnet 设备");
+                    sheet.navigationPage("tailnet 设备");
+                    LinearLayout group=sheet.group();
+                    int count=0,online=0;
+                    if(peers!=null)for(int i=0;i<peers.length();i++){
+                        JSONObject peer=peers.optJSONObject(i);
+                        if(peer==null)continue;
+                        StringBuilder label=new StringBuilder(peer.optString("name","未命名"));
+                        if(peer.optBoolean("self"))label.append(" · 本机");
+                        label.append(peer.optBoolean("online")?" · 在线":" · 离线");
+                        String ip=firstIp(peer),dns=peer.optString("dnsName"),os=peer.optString("os");
+                        if(!ip.isEmpty()||!dns.isEmpty()||!os.isEmpty()){
+                            label.append('\n');
+                            boolean first=true;
+                            if(!ip.isEmpty()){label.append(ip);first=false;}
+                            if(!os.isEmpty()){if(!first)label.append(" · ");label.append(os);first=false;}
+                            if(!dns.isEmpty()){if(!first)label.append(" · ");label.append(dns);}
+                        }
+                        JSONArray routes=peer.optJSONArray("routes");
+                        if(routes!=null&&routes.length()>0){
+                            label.append("\n子网路由    ");
+                            for(int j=0;j<routes.length();j++){if(j>0)label.append("、");label.append(routes.optString(j,""));}
+                        }
+                        if(peer.optBoolean("exitNodeOption"))label.append("\n可作为 Exit Node");
+                        final String copy=!ip.isEmpty()?ip:dns;
+                        final String copyLabel=!ip.isEmpty()?"节点地址":"MagicDNS 名称";
+                        sheet.action(group,label.toString(),0xff171719,()->copyText(app,copy,copyLabel));
+                        count++;
+                        if(peer.optBoolean("online"))online++;
+                    }
+                    if(count==0)sheet.action(group,"暂无 tailnet 设备",0xff171719,()->{});
+                    TextView hint=app.text(count+" 台设备，"+online+" 台在线。点击设备可复制节点地址或 MagicDNS 名称；列表来自 tailnet 控制面缓存。",13);
+                    hint.setGravity(Gravity.START);hint.setPadding(app.dp(16),app.dp(4),app.dp(16),app.dp(14));
+                    sheet.body.addView(hint);
+                    LinearLayout refresh=sheet.group();
+                    sheet.action(refresh,"刷新设备列表",0xff1476d9,()->{sheet.dismiss();showDevices(app);});
+                    sheet.show();
+                }catch(Exception e){Toast.makeText(app,cleanError(e,"设备列表格式错误"),Toast.LENGTH_LONG).show();}
+            });
+        });
+    }
+
+    private static void showRoutes(Main app){
+        JSONObject status=status();
+        JSONArray routes=status.optJSONArray("subnetRoutes");
+        StationSheet sheet=new StationSheet(app,"子网路由");
+        sheet.navigationPage("子网路由");
+        LinearLayout group=sheet.group();
+        int count=routes==null?0:routes.length();
+        boolean added=false;
+        if(routes!=null)for(int i=0;i<routes.length();i++){
+            final String prefix=routes.optString(i,"");
+            if(prefix.isEmpty())continue;
+            sheet.action(group,prefix,0xff171719,()->copyText(app,prefix,"子网路由"));
+            added=true;
+        }
+        if(!added)sheet.action(group,"暂无已学习的子网路由",0xff171719,()->{});
+        TextView hint=app.text(status.optBoolean("acceptRoutes")?"子网路由由 tailnet 中的子网路由器广播；点击可复制网段。":"请先开启“接受子网路由”。当前已学习的网段数量："+count+"。",13);
+        hint.setGravity(Gravity.START);hint.setPadding(app.dp(16),app.dp(4),app.dp(16),app.dp(14));
+        sheet.body.addView(hint);
+        sheet.show();
+    }
+
+    private static void askResolveName(Main app){
+        String suffix=status().optString("magicDnsSuffix");
+        StationSheet edit=new StationSheet(app,"MagicDNS 解析");
+        TextView hint=app.text(suffix.isEmpty()?"输入 tailnet 设备名或完整 MagicDNS 域名。":"输入 tailnet 设备名或完整 MagicDNS 域名，例如 sharkode-pc 或 sharkode-pc."+suffix+"。",13);
+        hint.setGravity(Gravity.START);hint.setPadding(app.dp(16),app.dp(4),app.dp(16),app.dp(10));
+        edit.body.addView(hint);
+        EditText field=app.field(edit.body,"设备名或 MagicDNS 域名",InputType.TYPE_CLASS_TEXT|InputType.TYPE_TEXT_VARIATION_URI);
+        field.setSingleLine(true);
+        field.setImeOptions(EditorInfo.IME_ACTION_DONE);
+        field.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
+        TextView result=app.text("",14);
+        result.setGravity(Gravity.START);result.setPadding(app.dp(16),app.dp(10),app.dp(16),app.dp(10));
+        result.setTextIsSelectable(true);result.setVisibility(View.GONE);
+        edit.body.addView(result);
+        final Runnable submit=()->{
+            String name=field.getText().toString().trim();
+            if(name.isEmpty()){field.setError("请输入 MagicDNS 名称");return;}
+            result.setVisibility(View.VISIBLE);result.setTextColor(0xff171719);result.setText("正在解析 "+name+"…");
+            worker.execute(()->{
+                String data=null,error="";
+                try{data=Peer.resolveTailnetName(name);}catch(Exception e){error=cleanError(e,"解析失败");}
+                final String raw=data,failure=error;
+                app.main.post(()->{
+                    if(!failure.isEmpty()){result.setTextColor(0xffb63c34);result.setText(failure);return;}
+                    try{
+                        JSONObject obj=new JSONObject(raw);
+                        StringBuilder out=new StringBuilder(obj.optString("name",name));
+                        JSONArray addrs=obj.optJSONArray("addresses");
+                        if(addrs!=null)for(int i=0;i<addrs.length();i++){
+                            String ip=addrs.optString(i,"");
+                            if(!ip.isEmpty())out.append('\n').append(ip);
+                        }
+                        result.setTextColor(0xff171719);result.setText(out.toString());
+                    }catch(Exception e){result.setTextColor(0xffb63c34);result.setText("解析结果格式错误");}
+                });
+            });
+        };
+        edit.done.setText("解析");
+        edit.done.setOnClickListener(v->submit.run());
+        field.setOnEditorActionListener((v,actionId,event)->{
+            if(actionId==EditorInfo.IME_ACTION_DONE){submit.run();return true;}
+            return false;
+        });
+        edit.show();
     }
 
     private static void deleteTree(File file){

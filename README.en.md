@@ -25,7 +25,7 @@ The tests check connection progress and network classification. They do not meas
 - [macOS](Mac/) and [Windows](Windows/) capture a window or desktop.
 - [Peer](Peer/) handles WebRTC connectivity. [Cloud](Cloud/) handles pairing, signaling and policy-controlled fallback.
 
-On Android, **Settings → Built-in Tailscale** runs an embedded [Tailscale](https://github.com/tailscale/tailscale) `tsnet` node inside the app. Sign in with an auth key or a browser login link to join your tailnet for the Tailscale direct path; it does not install the Tailscale app or occupy the system VPN slot. Login state stays in app-private storage and is cleared when you sign out.
+On Android, **Settings → Built-in Tailscale** runs an embedded [Tailscale](https://github.com/tailscale/tailscale) `tsnet` node inside the app. Sign in with an auth key or a browser login link to join your tailnet for the Tailscale direct path; it does not install the Tailscale app or occupy the system VPN slot. While connected, you can pick an Exit Node (optionally keeping its LAN reachable), accept subnet routes, inspect learned routes and the tailnet device list, and resolve MagicDNS names. These settings only affect the app's embedded socket, not system networking. Login state and routing preferences stay in app-private storage, and the node state is cleared when you sign out.
 
 See the [build instructions](README.md#build) and [self-hosting checklist](README.md#configure) in Chinese. The source snapshot uses placeholders. Bring your own endpoints, credentials and signing configuration. Full self-hosted pairing, notifications and payments have not been validated end to end.
 

@@ -20,8 +20,13 @@ func (r *routeNet) pathKind(a, b w.ICECandidateStats) string {
 		return "peer"
 	}
 	hosts := a.CandidateType == w.ICECandidateTypeHost && b.CandidateType == w.ICECandidateTypeHost
-	if r != nil && r.overlay[local.Unmap()] && overlayAddress(remote) {
-		return "mesh"
+	if r != nil && r.overlay[local.Unmap()] {
+		if overlayAddress(remote) {
+			return "mesh"
+		}
+		if node, ok := currentTailnet().(*tailnetNode); ok && node != nil && node.allowsDestination(remote) {
+			return "mesh"
+		}
 	}
 	private := func(ip netip.Addr) bool { return ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLoopback() }
 	if hosts && private(local) && private(remote) {

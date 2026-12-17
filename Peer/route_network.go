@@ -124,12 +124,20 @@ func networkForLink(base transport.Net, prefix string, policy *pathPlanner) (*ro
 
 func (r *routeNet) Interfaces() ([]*transport.Interface, error) { return r.interfaces, nil }
 
-// Do not send public STUN discovery or ordinary LAN probes from a mesh address.
-type meshSocket struct{ transport.UDPConn }
+// Do not send public STUN discovery or ordinary LAN probes from a mesh address,
+// unless the embedded node has an accepted subnet route or an exit node for it.
+type meshSocket struct {
+	transport.UDPConn
+	node *tailnetNode
+}
 
 func (c meshSocket) WriteTo(b []byte, dst net.Addr) (int, error) {
 	u, ok := dst.(*net.UDPAddr)
-	if !ok || !overlayAddress(u.AddrPort().Addr()) {
+	if !ok {
+		return 0, errNonMeshDestination
+	}
+	ip := u.AddrPort().Addr()
+	if !overlayAddress(ip) && (c.node == nil || !c.node.allowsDestination(ip)) {
 		return 0, errNonMeshDestination
 	}
 	return c.UDPConn.WriteTo(b, dst)
@@ -152,7 +160,8 @@ func (r *routeNet) ListenUDP(network string, addr *net.UDPAddr) (transport.UDPCo
 		if e != nil {
 			return nil, e
 		}
-		return meshSocket{c}, nil
+		embeddedNode, _ := node.(*tailnetNode)
+		return meshSocket{UDPConn: c, node: embeddedNode}, nil
 	}
 	// System Tailscale, managed VPNs and ordinary interfaces stay on OS sockets.
 	c, e := r.Net.ListenUDP(network, addr)
@@ -173,5 +182,14 @@ func (r *routeNet) PreferredICE(local, remote string) bool {
 		return r.preference == "native"
 	}
 	dst, err := netip.ParseAddr(remote)
-	return r.preference == "tailscale" && err == nil && overlayAddress(dst)
+	if err != nil || r.preference != "tailscale" {
+		return false
+	}
+	if overlayAddress(dst) {
+		return true
+	}
+	if node, ok := currentTailnet().(*tailnetNode); ok && node != nil && node.allowsDestination(dst) {
+		return true
+	}
+	return false
 }

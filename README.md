@@ -144,7 +144,7 @@ go install "golang.org/x/mobile/cmd/gobind@$mobile"
 bash Android/build-preview.sh
 ```
 
-Android 客户端内置 [Tailscale](https://github.com/tailscale/tailscale) `tsnet` 节点：在“设置 → 内置 Tailscale”中通过 Auth Key 或浏览器登录加入自己的 tailnet，应用内即可建立“Tailscale 虚拟网络直连”，不需要安装系统 Tailscale，也不会占用系统 VPN 槽位。登录状态保存在应用私有数据目录，退出登录时会清除。
+Android 客户端内置 [Tailscale](https://github.com/tailscale/tailscale) `tsnet` 节点：在“设置 → 内置 Tailscale”中通过 Auth Key 或浏览器登录加入自己的 tailnet，应用内即可建立“Tailscale 虚拟网络直连”，不需要安装系统 Tailscale，也不会占用系统 VPN 槽位。连接后可选择 Exit Node（含是否允许访问其局域网）、接受子网路由、查看已学习网段与 tailnet 设备列表，并按 MagicDNS 名称解析地址；这些能力仅作用于应用内嵌 socket，不改变系统网络。登录状态与路由偏好保存在应用私有数据目录，退出登录时会清除节点状态。
 
 在 `build/android-preview/` 查看 arm64 调试包。仓库只附带预览构建流程。
 

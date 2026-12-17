@@ -5,6 +5,9 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -13,7 +16,10 @@ import (
 	"github.com/pion/transport/v5"
 	"github.com/pion/transport/v5/stdnet"
 	w "github.com/pion/webrtc/v4"
+	"golang.org/x/net/dns/dnsmessage"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/types/key"
+	"tailscale.com/types/views"
 )
 
 type fakeTailnet struct {
@@ -478,5 +484,216 @@ func TestTailnetHostnameAndStartValidation(t *testing.T) {
 	}
 	if currentTailnet() != nil {
 		t.Fatal("failed start changed active node")
+	}
+}
+
+func TestTailnetPrefsPersistAndMask(t *testing.T) {
+	dir := t.TempDir()
+	want := tailnetPrefs{AcceptRoutes: true, ExitNodeID: "node-1", ExitNodeName: "desktop", ExitNodeAllowLAN: true}
+	if err := saveTailnetPrefs(dir, want); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadTailnetPrefs(dir); got != want {
+		t.Fatalf("prefs round trip: %+v", got)
+	}
+	info, err := os.Stat(filepath.Join(dir, tailnetPrefsFile))
+	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
+		t.Fatalf("prefs file mode: %v %v", info, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, tailnetPrefsFile), []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadTailnetPrefs(dir); !got.isZero() {
+		t.Fatalf("corrupt prefs accepted: %+v", got)
+	}
+	if err := saveTailnetPrefs(dir, tailnetPrefs{ExitNodeName: "stale", ExitNodeAllowLAN: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadTailnetPrefs(dir); !got.isZero() {
+		t.Fatalf("exit-node fields without id survived: %+v", got)
+	}
+
+	mp := prefsMask(want)
+	if !mp.RouteAllSet || !mp.RouteAll || !mp.ExitNodeIDSet || string(mp.ExitNodeID) != "node-1" ||
+		!mp.ExitNodeIPSet || mp.ExitNodeIP.IsValid() || !mp.AutoExitNodeSet || mp.AutoExitNode != "" ||
+		!mp.ExitNodeAllowLANAccessSet || !mp.ExitNodeAllowLANAccess {
+		t.Fatalf("prefs mask: %+v", mp)
+	}
+	clear := prefsMask(tailnetPrefs{ExitNodeAllowLAN: true})
+	if !clear.ExitNodeIDSet || clear.ExitNodeID != "" || clear.ExitNodeAllowLANAccess {
+		t.Fatalf("cleared prefs mask: %+v", clear)
+	}
+}
+
+type recordingUDPConn struct {
+	transport.UDPConn
+	wrote net.Addr
+}
+
+func (c *recordingUDPConn) WriteTo(b []byte, dst net.Addr) (int, error) {
+	c.wrote = dst
+	return len(b), nil
+}
+
+func TestTailnetAllowsRoutesAndExitNode(t *testing.T) {
+	ip4 := netip.MustParseAddr("100.101.102.103")
+	route := netip.MustParsePrefix("192.168.50.0/24")
+	node := &tailnetNode{
+		state:  "Running",
+		ip4:    ip4,
+		prefs:  tailnetPrefs{AcceptRoutes: true},
+		routes: []netip.Prefix{route},
+	}
+	lan := netip.MustParseAddr("192.168.50.20")
+	public := netip.MustParseAddr("8.8.8.8")
+	if !node.allowsDestination(ip4) || !node.allowsDestination(lan) {
+		t.Fatal("overlay or accepted subnet rejected")
+	}
+	if node.allowsDestination(public) {
+		t.Fatal("public destination allowed without exit node")
+	}
+	node.prefs.ExitNodeID = "exit-1"
+	if !node.allowsDestination(public) {
+		t.Fatal("public destination rejected with exit node")
+	}
+	node.state = "NeedsLogin"
+	if node.allowsDestination(public) || node.allowsDestination(lan) {
+		t.Fatal("not-running node allowed routed destination")
+	}
+
+	node.state = "Running"
+	rec := &recordingUDPConn{}
+	sock := meshSocket{UDPConn: rec, node: node}
+	dst := &net.UDPAddr{IP: net.IP(lan.AsSlice()), Port: 6881}
+	if _, err := sock.WriteTo([]byte("x"), dst); err != nil || rec.wrote == nil {
+		t.Fatalf("routed subnet write rejected: %v", err)
+	}
+	node.prefs.ExitNodeID = ""
+	node.routes = nil
+	rec.wrote = nil
+	if _, err := sock.WriteTo([]byte("x"), &net.UDPAddr{IP: net.IP(public.AsSlice()), Port: 6881}); !errors.Is(err, errNonMeshDestination) || rec.wrote != nil {
+		t.Fatalf("public write allowed without route: %v", err)
+	}
+	if _, err := (meshSocket{}).WriteTo(nil, &net.UDPAddr{IP: net.IP(public.AsSlice()), Port: 1}); !errors.Is(err, errNonMeshDestination) {
+		t.Fatalf("nil-node socket accepted public destination: %v", err)
+	}
+}
+
+func TestTailnetPeerListAndRoutes(t *testing.T) {
+	allowed := views.SliceOf([]netip.Prefix{
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("192.168.50.0/24"),
+		netip.MustParsePrefix("0.0.0.0/0"),
+	})
+	primary := views.SliceOf([]netip.Prefix{
+		netip.MustParsePrefix("192.168.50.0/24"),
+		netip.MustParsePrefix("10.20.0.0/16"),
+	})
+	k1 := key.NewNode().Public()
+	k2 := key.NewNode().Public()
+	status := &ipnstate.Status{
+		TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.101.102.103")},
+		CurrentTailnet: &ipnstate.TailnetStatus{
+			Name:            "example.ts.net",
+			MagicDNSSuffix:  "example.ts.net.",
+			MagicDNSEnabled: true,
+		},
+		Self: &ipnstate.PeerStatus{
+			ID:           "self-id",
+			HostName:     "sharkode-pixel",
+			DNSName:      "sharkode-pixel.example.ts.net.",
+			TailscaleIPs: []netip.Addr{netip.MustParseAddr("100.101.102.103")},
+			OS:           "android",
+		},
+		Peer: map[key.NodePublic]*ipnstate.PeerStatus{
+			k1: {
+				ID:             "peer-exit",
+				HostName:       "desktop",
+				DNSName:        "desktop.example.ts.net.",
+				TailscaleIPs:   []netip.Addr{netip.MustParseAddr("100.101.102.104")},
+				OS:             "windows",
+				Online:         true,
+				ExitNodeOption: true,
+				AllowedIPs:     &allowed,
+				PrimaryRoutes:  &primary,
+			},
+			k2: {
+				ID:       "peer-offline",
+				HostName: "laptop",
+				Online:   false,
+			},
+		},
+	}
+	res := buildTailnetPeers(status, tailnetPrefs{ExitNodeID: "peer-exit", ExitNodeName: "desktop"})
+	if !res.Enabled || res.MagicDNSSuffix != "example.ts.net" || len(res.Peers) != 3 {
+		t.Fatalf("peer result %+v", res)
+	}
+	if !res.Peers[0].Self || res.Peers[0].Name != "sharkode-pixel" || len(res.Peers[0].IPs) != 1 {
+		t.Fatalf("self entry %+v", res.Peers[0])
+	}
+	if res.Peers[1].Name != "desktop" || !res.Peers[1].ExitNodeOption || !res.Peers[1].Online {
+		t.Fatalf("online peer ordering %+v", res.Peers[1])
+	}
+	if got := strings.Join(res.Peers[1].Routes, ","); got != "10.20.0.0/16,192.168.50.0/24" {
+		t.Fatalf("routes %q", got)
+	}
+	if res.Peers[2].Name != "laptop" || res.Peers[2].Online {
+		t.Fatalf("offline peer %+v", res.Peers[2])
+	}
+
+	node := &tailnetNode{prefs: tailnetPrefs{AcceptRoutes: true, ExitNodeID: "peer-exit"}}
+	node.observePeers(status)
+	if len(node.routes) != 2 || node.prefs.ExitNodeName != "desktop" {
+		t.Fatalf("observed routes %v exit=%q", node.routes, node.prefs.ExitNodeName)
+	}
+}
+
+func TestTailnetDNSResponseParser(t *testing.T) {
+	rawAAAA := netip.MustParseAddr("fd7a:115c:a1e0::104").As16()
+	msg := dnsmessage.Message{
+		Header: dnsmessage.Header{ID: 1, Response: true},
+		Answers: []dnsmessage.Resource{
+			{
+				Header: dnsmessage.ResourceHeader{
+					Name:  dnsmessage.MustNewName("desktop.example.ts.net."),
+					Type:  dnsmessage.TypeCNAME,
+					Class: dnsmessage.ClassINET,
+					TTL:   60,
+				},
+				Body: &dnsmessage.CNAMEResource{CNAME: dnsmessage.MustNewName("desktop.example.ts.net.")},
+			},
+			{
+				Header: dnsmessage.ResourceHeader{
+					Name:  dnsmessage.MustNewName("desktop.example.ts.net."),
+					Type:  dnsmessage.TypeA,
+					Class: dnsmessage.ClassINET,
+					TTL:   60,
+				},
+				Body: &dnsmessage.AResource{A: [4]byte{100, 101, 102, 104}},
+			},
+			{
+				Header: dnsmessage.ResourceHeader{
+					Name:  dnsmessage.MustNewName("desktop.example.ts.net."),
+					Type:  dnsmessage.TypeAAAA,
+					Class: dnsmessage.ClassINET,
+					TTL:   60,
+				},
+				Body: &dnsmessage.AAAAResource{AAAA: rawAAAA},
+			},
+		},
+	}
+	packed, err := msg.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ips, err := parseDNSAddresses(packed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(ips, ","); got != "100.101.102.104,fd7a:115c:a1e0::104" {
+		t.Fatalf("dns addresses %q", got)
+	}
+	if _, err := parseDNSAddresses([]byte{1, 2, 3}); err == nil {
+		t.Fatal("corrupt DNS response accepted")
 	}
 }
