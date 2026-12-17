@@ -22,6 +22,7 @@ const (
 	tailnetRunningState    = "Running"
 	tailnetPollInterval    = 400 * time.Millisecond
 	tailnetPollTimeout     = 3 * time.Second
+	tailnetLogoutTimeout   = 10 * time.Second
 )
 
 // tailnetOverlay is the packet path and address set of the embedded node.
@@ -138,6 +139,30 @@ func StopTailnet() error {
 	return stopTailnetLocked()
 }
 
+// LogoutTailnet logs the node out on the control server before stopping it.
+// Callers that want a clean re-login should also remove the state directory.
+func LogoutTailnet() error {
+	tailnetOps.Lock()
+	defer tailnetOps.Unlock()
+	node, _ := currentTailnet().(*tailnetNode)
+	if node == nil {
+		return nil
+	}
+	var logoutErr error
+	client, err := node.server.LocalClient()
+	if err != nil {
+		logoutErr = err
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), tailnetLogoutTimeout)
+		logoutErr = client.Logout(ctx)
+		cancel()
+	}
+	if stopErr := stopTailnetLocked(); logoutErr == nil {
+		logoutErr = stopErr
+	}
+	return logoutErr
+}
+
 func stopTailnetLocked() error {
 	node, _ := currentTailnet().(*tailnetNode)
 	if node == nil {
@@ -170,8 +195,12 @@ func TailnetStatus() string {
 		status.Expired = node.expired
 		status.Health = append([]string(nil), node.health...)
 		status.Error = node.errText
+		host := node.nodeHost
+		if host == "" {
+			host = node.hostname
+		}
+		status.Hostname = host
 		node.mu.RUnlock()
-		status.Hostname = node.hostname
 		if status.State == "" {
 			status.State = "Starting"
 		}
@@ -202,7 +231,7 @@ func (n *tailnetNode) poll(ctx context.Context) {
 func (n *tailnetNode) refresh(ctx context.Context, client *local.Client) {
 	probe, cancel := context.WithTimeout(ctx, tailnetPollTimeout)
 	defer cancel()
-	status, err := client.Status(probe)
+	status, err := client.StatusWithoutPeers(probe)
 	if err != nil {
 		n.fail(ctx, err)
 		return
@@ -228,6 +257,11 @@ func (n *tailnetNode) apply(status *ipnstate.Status) {
 	n.state = status.BackendState
 	n.loginURL = status.AuthURL
 	n.ip4, n.ip6 = netip.Addr{}, netip.Addr{}
+	n.dnsName = ""
+	n.nodeHost = ""
+	n.tailnet = ""
+	n.keyExpiry = ""
+	n.expired = false
 	for _, ip := range status.TailscaleIPs {
 		ip = ip.Unmap()
 		if ip.Is4() && !n.ip4.IsValid() {
@@ -241,7 +275,6 @@ func (n *tailnetNode) apply(status *ipnstate.Status) {
 		n.dnsName = strings.TrimSuffix(status.Self.DNSName, ".")
 		n.nodeHost = status.Self.HostName
 		n.expired = status.Self.Expired
-		n.keyExpiry = ""
 		if status.Self.KeyExpiry != nil {
 			n.keyExpiry = status.Self.KeyExpiry.UTC().Format(time.RFC3339)
 		}

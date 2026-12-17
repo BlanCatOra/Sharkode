@@ -281,6 +281,52 @@ func TestTailnetNodeListenUDPValidation(t *testing.T) {
 	}
 }
 
+func TestTailnetStatusUsesRegisteredHostAndClearsStaleState(t *testing.T) {
+	ip4 := netip.MustParseAddr("100.101.102.103")
+	ip6 := netip.MustParseAddr("fd7a:115c:a1e0::103")
+	expiry := time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC)
+	node := &tailnetNode{hostname: "configured-name", state: "Starting"}
+	installFakeTailnet(t, node)
+
+	node.apply(&ipnstate.Status{
+		BackendState: "Running",
+		TailscaleIPs: []netip.Addr{ip4, ip6},
+		AuthURL:      "https://login.example.invalid/a",
+		Self: &ipnstate.PeerStatus{
+			HostName:  "sharkode-pixel",
+			DNSName:   "sharkode-pixel.tail.example.ts.net.",
+			KeyExpiry: &expiry,
+			Expired:   true,
+		},
+		CurrentTailnet: &ipnstate.TailnetStatus{Name: "example-tailnet"},
+		Health:         []string{"example warning"},
+	})
+	var on tailnetStatus
+	if err := json.Unmarshal([]byte(TailnetStatus()), &on); err != nil {
+		t.Fatal(err)
+	}
+	if on.Hostname != "sharkode-pixel" || on.DNSName != "sharkode-pixel.tail.example.ts.net" {
+		t.Fatalf("registered host not exposed: %+v", on)
+	}
+	if on.IP4 != ip4.String() || on.IP6 != ip6.String() || on.Tailnet != "example-tailnet" {
+		t.Fatalf("running status fields: %+v", on)
+	}
+	if on.KeyExpiry != expiry.Format(time.RFC3339) || !on.Expired || len(on.Health) != 1 {
+		t.Fatalf("expiry or health missing: %+v", on)
+	}
+
+	node.apply(&ipnstate.Status{BackendState: "NeedsLogin"})
+	var off tailnetStatus
+	if err := json.Unmarshal([]byte(TailnetStatus()), &off); err != nil {
+		t.Fatal(err)
+	}
+	if off.State != "NeedsLogin" || off.IP4 != "" || off.IP6 != "" || off.DNSName != "" ||
+		off.Tailnet != "" || off.KeyExpiry != "" || off.Expired || len(off.Health) != 0 ||
+		off.Hostname != "configured-name" {
+		t.Fatalf("stale fields survived state change: %+v", off)
+	}
+}
+
 type testAddr string
 
 func (a testAddr) Network() string { return "udp" }

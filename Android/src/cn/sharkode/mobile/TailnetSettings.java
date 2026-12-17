@@ -112,9 +112,17 @@ final class TailnetSettings {
         worker.execute(()->{
             JSONObject status=status();
             if(status.optBoolean("enabled"))return;
+            String error="";
             try{Peer.startTailnet(dir,host,"","");}
-            catch(Exception ignored){}
+            catch(Exception failure){
+                error=failure.getMessage()==null||failure.getMessage().isEmpty()?"无法启动内置 Tailscale":failure.getMessage();
+            }
+            final String failure=error;
             app.main.post(()->{
+                if(!failure.isEmpty()){
+                    app.getPreferences(0).edit().putBoolean(KEY_ENABLED,false).apply();
+                    Toast.makeText(app,failure,Toast.LENGTH_LONG).show();
+                }
                 refreshRow(app);
                 if(sheetRefresh!=null)sheetRefresh.run();
             });
@@ -168,8 +176,6 @@ final class TailnetSettings {
         TextView device=sheet.action(info,"设备名称    —",0xff171719,()->{});
         TextView expiry=sheet.action(info,"到期时间    —",0xff171719,()->{});
         LinearLayout login=sheet.group();
-        sheet.action(login,"在浏览器中打开登录链接",0xff1476d9,()->openLogin(app));
-        sheet.action(login,"复制登录链接",0xff171719,()->copyLogin(app));
         LinearLayout actions=sheet.group();
         sheet.action(actions,"退出登录并移除节点",0xffb63c34,()->StationSheet.confirm(app,"退出内置 Tailscale？","将停止内嵌节点并清除本机保存的节点状态，下次需要重新登录。正在使用内置 Tailscale 的连接会回退到其他线路。","退出登录",true,()->logout(app),null));
         TextView problem=app.text("",13);problem.setGravity(Gravity.START);problem.setPadding(app.dp(16),0,app.dp(16),app.dp(8));problem.setTextColor(0xffb63c34);
@@ -177,11 +183,20 @@ final class TailnetSettings {
         TextView tip=app.text("",13);tip.setGravity(Gravity.START);tip.setPadding(app.dp(16),app.dp(12),app.dp(16),app.dp(16));
         sheet.body.addView(tip);
         final boolean[] syncing={false};
+        final Runnable[] renderRef=new Runnable[1];
+        final TextView openRow=sheet.action(login,"在浏览器中打开登录链接",0xff1476d9,()->openLogin(app));
+        final TextView copyRow=sheet.action(login,"复制登录链接",0xff171719,()->copyLogin(app));
+        final TextView keyRow=sheet.action(login,"使用 Auth Key 登录",0xff171719,()->askAuthKey(app,renderRef[0]));
+        final TextView linkRow=sheet.action(login,"重新生成登录链接",0xff171719,()->launch(app,"",renderRef[0]));
         final Runnable render=new Runnable(){
             public void run(){
                 JSONObject status=status();
                 boolean wanted=app.getPreferences(0).getBoolean(KEY_ENABLED,false);
                 boolean on=status.optBoolean("enabled")||wanted;
+                String stateValue=status.optString("state","");
+                boolean needsLogin="NeedsLogin".equals(stateValue);
+                String loginUrl=status.optString("loginUrl");
+                boolean hasLink=!loginUrl.isEmpty();
                 syncing[0]=true;toggle.setChecked(on);syncing[0]=false;
                 state.setText("状态    "+stateTitle(status,wanted));
                 String tailnet=status.optString("tailnet");
@@ -196,7 +211,11 @@ final class TailnetSettings {
                 String expires=status.optString("keyExpiry");
                 String expiryText=status.optBoolean("expired")?"已过期，请重新登录":expires.isEmpty()?"—":expires.length()>=10?expires.substring(0,10):expires;
                 expiry.setVisibility(on?View.VISIBLE:View.GONE);expiry.setText("到期时间    "+expiryText);
-                login.setVisibility(status.optString("loginUrl").isEmpty()?View.GONE:View.VISIBLE);
+                openRow.setVisibility(hasLink?View.VISIBLE:View.GONE);
+                copyRow.setVisibility(hasLink?View.VISIBLE:View.GONE);
+                keyRow.setVisibility(needsLogin?View.VISIBLE:View.GONE);
+                linkRow.setVisibility(needsLogin?View.VISIBLE:View.GONE);
+                login.setVisibility(hasLink||needsLogin?View.VISIBLE:View.GONE);
                 StringBuilder issues=new StringBuilder();
                 String error=status.optString("error");
                 if(!error.isEmpty())issues.append(error);
@@ -213,6 +232,7 @@ final class TailnetSettings {
                 refreshRow(app);
             }
         };
+        renderRef[0]=render;
         toggle.setOnCheckedChangeListener((v,checked)->{
             if(syncing[0])return;
             if(checked){
@@ -307,12 +327,19 @@ final class TailnetSettings {
     private static void logout(Main app){
         final String dir=dir(app);
         worker.execute(()->{
-            try{Peer.stopTailnet();}catch(Exception ignored){}
+            String failure="";
+            try{Peer.logoutTailnet();}
+            catch(Exception error){
+                try{Peer.stopTailnet();}catch(Exception ignored){}
+                if(error.getMessage()!=null&&!error.getMessage().isEmpty())failure=error.getMessage();
+                else failure="logout failed";
+            }
             deleteTree(new File(dir));
+            final boolean unconfirmed=!failure.isEmpty();
             app.main.post(()->{
                 app.getPreferences(0).edit().putBoolean(KEY_ENABLED,false).apply();
                 wasRunning=false;
-                Toast.makeText(app,"已退出内置 Tailscale",Toast.LENGTH_SHORT).show();
+                Toast.makeText(app,unconfirmed?"已清除本地节点状态，但未能通知 tailnet 服务器":"已退出内置 Tailscale",unconfirmed?Toast.LENGTH_LONG:Toast.LENGTH_SHORT).show();
                 if(sheetRefresh!=null)sheetRefresh.run();
                 refreshRow(app);
                 reconnect(app);
