@@ -878,14 +878,23 @@ func TailnetPeers() (string, error) {
 	return string(data), nil
 }
 
+var (
+	errDNSNameNotFound = errors.New("未找到该设备的 MagicDNS 记录")
+	errDNSQueryFailed  = errors.New("DNS 查询失败，请稍后重试")
+)
+
 func parseDNSAddresses(raw []byte) ([]string, error) {
 	var p dnsmessage.Parser
 	header, err := p.Start(raw)
 	if err != nil {
 		return nil, err
 	}
-	if header.RCode != dnsmessage.RCodeSuccess {
-		return nil, fmt.Errorf("DNS rcode %s", header.RCode)
+	switch header.RCode {
+	case dnsmessage.RCodeSuccess:
+	case dnsmessage.RCodeNameError:
+		return nil, errDNSNameNotFound
+	default:
+		return nil, errDNSQueryFailed
 	}
 	_ = p.SkipAllQuestions()
 	var out []string
@@ -958,7 +967,9 @@ func ResolveTailnetName(raw string) (string, error) {
 			}
 			ips, err := parseDNSAddresses(rawResp)
 			if err != nil {
-				lastErr = err
+				if !errors.Is(err, errDNSNameNotFound) {
+					lastErr = err
+				}
 				continue
 			}
 			for _, ip := range ips {
@@ -974,9 +985,16 @@ func ResolveTailnetName(raw string) (string, error) {
 	}
 	if len(addresses) == 0 {
 		if lastErr != nil {
+			message := lastErr.Error()
+			if errors.Is(lastErr, context.DeadlineExceeded) || strings.Contains(message, "context deadline exceeded") {
+				return "", errors.New("解析超时，请检查网络后重试")
+			}
+			if errors.Is(lastErr, errDNSQueryFailed) || strings.Contains(message, "local-tailscaled.sock") {
+				return "", errDNSQueryFailed
+			}
 			return "", fmt.Errorf("解析失败：%v", lastErr)
 		}
-		return "", errors.New("未找到该设备的 MagicDNS 记录")
+		return "", errDNSNameNotFound
 	}
 	data, _ := json.Marshal(tailnetDNSResult{Name: name, Addresses: addresses})
 	return string(data), nil

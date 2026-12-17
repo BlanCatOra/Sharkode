@@ -696,4 +696,24 @@ func TestTailnetDNSResponseParser(t *testing.T) {
 	if _, err := parseDNSAddresses([]byte{1, 2, 3}); err == nil {
 		t.Fatal("corrupt DNS response accepted")
 	}
+	nx := dnsmessage.Message{
+		Header: dnsmessage.Header{ID: 2, Response: true, RCode: dnsmessage.RCodeNameError},
+	}
+	packedNX, err := nx.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseDNSAddresses(packedNX); !errors.Is(err, errDNSNameNotFound) {
+		t.Fatalf("NXDOMAIN error = %v, want %v", err, errDNSNameNotFound)
+	}
+	servfail := dnsmessage.Message{
+		Header: dnsmessage.Header{ID: 3, Response: true, RCode: dnsmessage.RCodeServerFailure},
+	}
+	packedFail, err := servfail.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseDNSAddresses(packedFail); !errors.Is(err, errDNSQueryFailed) {
+		t.Fatalf("SERVFAIL error = %v, want %v", err, errDNSQueryFailed)
+	}
 }
