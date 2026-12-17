@@ -42,6 +42,7 @@ type routeNet struct {
 	*pathPlanner
 	interfaces     []*transport.Interface
 	overlay        map[netip.Addr]bool
+	embedded       map[netip.Addr]bool
 	preference     string
 	initialPrimary string
 }
@@ -66,7 +67,12 @@ func networkForLink(base transport.Net, prefix string, policy *pathPlanner) (*ro
 	if err != nil {
 		return nil, err
 	}
-	r := &routeNet{Net: base, pathPlanner: policy, overlay: make(map[netip.Addr]bool)}
+	// The embedded node presents itself as a regular overlay interface.
+	extra := tailnetInterface()
+	if extra != nil {
+		all = append(all, extra)
+	}
+	r := &routeNet{Net: base, pathPlanner: policy, overlay: make(map[netip.Addr]bool), embedded: make(map[netip.Addr]bool)}
 	for _, iface := range all {
 		if iface.Flags&net.FlagUp == 0 || !matchesInterface(iface.Name, prefix) {
 			continue
@@ -101,6 +107,11 @@ func networkForLink(base transport.Net, prefix string, policy *pathPlanner) (*ro
 			ip := interfaceIP(addr)
 			if overlayAddress(ip) {
 				filtered.AddAddress(addr)
+				if iface == extra {
+					// Only these addresses belong to the in-process tsnet node.
+					// A system Tailscale interface keeps its own OS socket.
+					r.embedded[ip] = true
+				}
 				r.overlay[ip] = true
 			}
 		}
@@ -125,10 +136,26 @@ func (c meshSocket) WriteTo(b []byte, dst net.Addr) (int, error) {
 }
 
 func (r *routeNet) ListenUDP(network string, addr *net.UDPAddr) (transport.UDPConn, error) {
-	c, e := r.Net.ListenUDP(network, addr)
-	if e == nil && addr != nil && r.overlay[addr.AddrPort().Addr().Unmap()] {
+	var embedded bool
+	if addr != nil {
+		if ip, ok := netip.AddrFromSlice(addr.IP); ok {
+			embedded = r.embedded[ip.Unmap()]
+		}
+	}
+	if embedded {
+		// Never fall back to an OS socket for a synthetic overlay address.
+		node := currentTailnet()
+		if node == nil {
+			return nil, errTailnetUnavailable
+		}
+		c, e := node.listenUDP(network, addr)
+		if e != nil {
+			return nil, e
+		}
 		return meshSocket{c}, nil
 	}
+	// System Tailscale, managed VPNs and ordinary interfaces stay on OS sockets.
+	c, e := r.Net.ListenUDP(network, addr)
 	return c, e
 }
 

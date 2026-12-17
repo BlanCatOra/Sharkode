@@ -172,7 +172,7 @@ public class Main extends Activity {
             view.remove();
             BrandArrival.show(this);
         });
-        try{JSONObject saved=Session.read(this);if(saved!=null){host.restore(saved);devices.restore(saved);email=saved.getString("email");lastWindowName=saved.optString("windowName");windowsHost=saved.optBoolean("windowsHost");computer=saved.optString("computer");target=saved.optString("target","desktop");paired=!saved.optString("device").isEmpty();}}catch(Exception ignored){}layout();notificationRoute(getIntent());if(intro&&Build.VERSION.SDK_INT<31)BrandArrival.show(this);}
+        try{JSONObject saved=Session.read(this);if(saved!=null){host.restore(saved);devices.restore(saved);email=saved.getString("email");lastWindowName=saved.optString("windowName");windowsHost=saved.optBoolean("windowsHost");computer=saved.optString("computer");target=saved.optString("target","desktop");paired=!saved.optString("device").isEmpty();}}catch(Exception ignored){}layout();notificationRoute(getIntent());if(intro&&Build.VERSION.SDK_INT<31)BrandArrival.show(this);TailnetSettings.resume(this);}
     @Override public void onWindowFocusChanged(boolean focused){
         super.onWindowFocusChanged(focused);
         if(!focused)sky.stop();
@@ -279,6 +279,9 @@ public class Main extends Activity {
         TextView connection=sheet.action(content,"连接方式    "+ConnectionPreference.selected(this).title,0xff171719,()->{});
         settingsIcon(connection,"network");
         connection.setOnClickListener(v->chooseConnection(connection));
+        TextView tailnet=sheet.action(content,"内置 Tailscale    "+TailnetSettings.summary(this),0xff171719,()->{});
+        settingsIcon(tailnet,"tailnet");
+        tailnet.setOnClickListener(v->TailnetSettings.show(this,tailnet));
         TextView background=sheet.action(content,"后台断开时间    "+BackgroundConnection.selected(getPreferences(0)).title,0xff171719,()->{});
         settingsIcon(background,"history");
         background.setOnClickListener(v->{
@@ -372,7 +375,7 @@ public class Main extends Activity {
                 if(watching())start();
             });
         }
-        TextView hint=text("全自动会根据延迟和稳定性选择线路。手机和电脑均更新后，连接中也能自动切换。\n\n选择 Tailscale 优先时，请在手机和电脑上开启 Tailscale，并确保两端可以互访。首选线路不可用时会自动尝试其他方式。",13);
+        TextView hint=text("全自动会根据延迟和稳定性选择线路。手机和电脑均更新后，连接中也能自动切换。\n\n选择 Tailscale 优先时，请使用系统 Tailscale 或已在“设置 → 内置 Tailscale”启用的内置节点，并确保手机和电脑在同一 tailnet 且可以互访。首选线路不可用时会自动尝试其他方式。",13);
         hint.setPadding(dp(16),dp(12),dp(16),dp(16));
         picker.body.addView(hint);
         picker.show();
@@ -909,7 +912,7 @@ public class Main extends Activity {
         if(paused&&!video.isShutdown())video.execute(direct::close);
     };
     protected void onPause(){
-        super.onPause();releases.pause();
+        super.onPause();TailnetSettings.pause(this);releases.pause();
         if(!releases.required)pauseRemote(watching()&&!isFinishing()&&!frame.isEmpty()
             ?BackgroundConnection.selected(getPreferences(0)):BackgroundConnection.NOW);
     }
@@ -929,6 +932,6 @@ public class Main extends Activity {
         if(ocean!=null)ocean.onPause();
     }
     protected void onResume(){super.onResume();if(refreshAlertCheck!=null)refreshAlertCheck.run();releases.resume(releaseBuild);if(!releases.required)resumeRemote();}
-    void resumeRemote(){main.removeCallbacks(expireBackground);if(checkout!=null)checkout.resume();if(refreshMembership!=null)refreshMembership.run();if(!email.isEmpty()){TaskAlerts.resume(this);if(stage!=null)stage.glyphs();}resuming=paused;paused=false;if(ocean!=null&&ocean.getVisibility()==View.VISIBLE)ocean.onResume();if(paired)start();resuming=false;}
-    protected void onDestroy(){main.removeCallbacks(expireBackground);sky.close();releases.close();if(observingNetwork)getSystemService(android.net.ConnectivityManager.class).unregisterNetworkCallback(routeChange);privacyScreen.close();main.removeCallbacks(resumeRoute);invalidatePreview();network.shutdownNow();inputLane.shutdown();video.execute(()->{avc.close();direct.close();});video.shutdown();super.onDestroy();}
+    void resumeRemote(){main.removeCallbacks(expireBackground);if(checkout!=null)checkout.resume();if(refreshMembership!=null)refreshMembership.run();if(!email.isEmpty()){TaskAlerts.resume(this);if(stage!=null)stage.glyphs();}resuming=paused;paused=false;if(ocean!=null&&ocean.getVisibility()==View.VISIBLE)ocean.onResume();if(paired)start();resuming=false;TailnetSettings.observe(this);}
+    protected void onDestroy(){TailnetSettings.release(this);main.removeCallbacks(expireBackground);sky.close();releases.close();if(observingNetwork)getSystemService(android.net.ConnectivityManager.class).unregisterNetworkCallback(routeChange);privacyScreen.close();main.removeCallbacks(resumeRoute);invalidatePreview();network.shutdownNow();inputLane.shutdown();video.execute(()->{avc.close();direct.close();});video.shutdown();super.onDestroy();}
 }

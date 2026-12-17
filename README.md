@@ -144,6 +144,8 @@ go install "golang.org/x/mobile/cmd/gobind@$mobile"
 bash Android/build-preview.sh
 ```
 
+Android 客户端内置 [Tailscale](https://github.com/tailscale/tailscale) `tsnet` 节点：在“设置 → 内置 Tailscale”中通过 Auth Key 或浏览器登录加入自己的 tailnet，应用内即可建立“Tailscale 虚拟网络直连”，不需要安装系统 Tailscale，也不会占用系统 VPN 槽位。登录状态保存在应用私有数据目录，退出登录时会清除。
+
 在 `build/android-preview/` 查看 arm64 调试包。仓库只附带预览构建流程。
 
 <a id="windows"></a>
@@ -198,6 +200,7 @@ git grep -n -E 'example[.]invalid|gateway.*example.*invalid|192[.]0[.]2[.]45|REP
 | [Liquid Glass UI](https://liquidglass.onemorethink.dev/) | 玻璃质感和交互设计参考，尤其是 [Sweep](https://liquidglass.onemorethink.dev/docs/sweep) 与 [Action Button](https://liquidglass.onemorethink.dev/docs/action-button)。 |
 | [Pion WebRTC](https://github.com/pion/webrtc) · [Pion ICE](https://github.com/pion/ice) | 支持跨平台实时连接与路径探测。[依赖声明](ThirdParty/Peer-NOTICES.txt) · [ICE 许可](Peer/pionice/LICENSE) |
 | [Sparkle](https://github.com/sparkle-project/Sparkle) | macOS 应用更新。[许可文件](ThirdParty/Sparkle-LICENSE) |
+| [Tailscale](https://github.com/tailscale/tailscale) · tsnet | Android 应用内嵌 tailnet 节点，不占用系统 VPN 槽位。[依赖声明](ThirdParty/Peer-NOTICES.txt) · [BSD-3-Clause](https://github.com/tailscale/tailscale/blob/main/LICENSE) |
 | [Apache ECharts](https://github.com/apache/echarts) · [Tom Select](https://github.com/orchidjs/tom-select) | 管理后台的趋势图和筛选控件。[第三方资源与许可](Web/console-kit/vendor/) |
 
 <a id="contact"></a>

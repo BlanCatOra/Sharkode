@@ -12,6 +12,7 @@ cp -L Web/media/wordmark.png "$D/assets/"
 cp -RL Android/res "$D/res"
 cp -L Assets.xcassets/Ocean.dataset/scene.html "$D/assets/ocean.html"
 cp ThirdParty/DistortionWavesKit/LICENSE "$D/assets/DistortionWavesKit-LICENSE"
+cp ThirdParty/Peer-NOTICES.txt "$D/assets/Peer-NOTICES.txt"
 deps=build/android-deps
 mkdir -p "$deps"
 for artifact in com/google/zxing/core/3.5.3/core-3.5.3 com/squareup/okhttp3/okhttp/3.14.9/okhttp-3.14.9 com/squareup/okio/okio/1.17.2/okio-1.17.2; do

@@ -1,5 +1,10 @@
 # 修改记录
 
+## 2026-12-17 · Android 内置 Tailscale
+
+- Android 客户端在 Peer 内嵌 `tailscale.com/tsnet` 节点，设置页新增“内置 Tailscale”：支持 Auth Key 与浏览器登录、节点状态与地址显示、退出登录并清除节点状态；不创建系统 VPN。
+- 补充 Tailscale 及新增传递依赖的第三方许可声明，APK 内置 `Peer-NOTICES.txt`。
+
 ## 2026-12-17 · 社区版公开
 
 - 增加官网快捷入口、英文介绍、连接测试命令、参与指南和问题模板。
