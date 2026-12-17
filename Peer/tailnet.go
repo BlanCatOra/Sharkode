@@ -948,9 +948,9 @@ func ResolveTailnetName(raw string) (string, error) {
 	seen := map[string]bool{}
 	var lastErr error
 	for _, candidate := range candidates {
-		for _, qtype := range []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA} {
+		for _, queryType := range []string{"A", "AAAA"} {
 			ctx, cancel := context.WithTimeout(context.Background(), tailnetPollTimeout)
-			rawResp, _, err := client.QueryDNS(ctx, candidate, qtype.String())
+			rawResp, _, err := client.QueryDNS(ctx, candidate, queryType)
 			cancel()
 			if err != nil {
 				lastErr = err

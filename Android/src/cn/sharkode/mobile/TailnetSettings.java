@@ -33,12 +33,15 @@ final class TailnetSettings {
     private static final long POLL_MS=1000;
     private static Main observed;
     private static boolean observing,wasRunning;
+    private static boolean browserLoginPending;
+    private static String lastBrowserLoginUrl="";
     private static TextView summaryRow;
     private static Runnable sheetRefresh;
     private static final Runnable watch=new Runnable(){
         public void run(){
             Main app=observed;
             if(app==null||!observing||app.isDestroyed()||app.isFinishing())return;
+            maybeOpenBrowserLogin(app);
             if(summaryRow!=null)refreshRow(app);
             if(sheetRefresh!=null)sheetRefresh.run();
             JSONObject status=status();
@@ -197,7 +200,7 @@ final class TailnetSettings {
         final TextView openRow=sheet.action(login,"在浏览器中打开登录链接",0xff1476d9,()->openLogin(app));
         final TextView copyRow=sheet.action(login,"复制登录链接",0xff171719,()->copyLogin(app));
         final TextView keyRow=sheet.action(login,"使用 Auth Key 登录",0xff171719,()->askAuthKey(app,renderRef[0]));
-        final TextView linkRow=sheet.action(login,"重新生成登录链接",0xff171719,()->launch(app,"",renderRef[0]));
+        final TextView linkRow=sheet.action(login,"重新生成登录链接",0xff171719,()->launchBrowserLogin(app,renderRef[0]));
         final Runnable render=new Runnable(){
             public void run(){
                 JSONObject status=status();
@@ -315,7 +318,7 @@ final class TailnetSettings {
         picker.navigationPage("启用内置 Tailscale");
         LinearLayout group=picker.group();
         picker.action(group,"使用 Auth Key 登录",Color.BLACK,()->{picker.dismiss();askAuthKey(app,after);});
-        picker.action(group,"浏览器登录",Color.BLACK,()->{picker.dismiss();launch(app,"",after);});
+        picker.action(group,"浏览器登录",Color.BLACK,()->{picker.dismiss();launchBrowserLogin(app,after);});
         TextView hint=app.text("Auth Key 在 tailnet 管理后台创建。它只用于本次登录，不会保存到设置，也不会发送给 Sharkode 服务器。\n\n浏览器登录会生成一次性登录链接，完成授权后自动连接。",13);
         hint.setGravity(Gravity.START);
         hint.setPadding(app.dp(16),app.dp(12),app.dp(16),app.dp(16));
@@ -366,6 +369,21 @@ final class TailnetSettings {
                 refreshRow(app);
             });
         });
+    }
+
+    private static void launchBrowserLogin(Main app,Runnable after){
+        Toast.makeText(app,"正在生成登录链接…",Toast.LENGTH_SHORT).show();
+        launch(app,"",()->{browserLoginPending=true;lastBrowserLoginUrl="";if(after!=null)after.run();});
+    }
+
+    private static void maybeOpenBrowserLogin(Main app){
+        if(!browserLoginPending)return;
+        if(!app.getPreferences(0).getBoolean(KEY_ENABLED,false)){browserLoginPending=false;return;}
+        JSONObject status=status();
+        String url=status.optString("loginUrl");
+        if(url.isEmpty()||url.equals(lastBrowserLoginUrl))return;
+        browserLoginPending=false;lastBrowserLoginUrl=url;
+        openLoginUrl(app,url);
     }
 
     private static void disable(Main app,Runnable after){
@@ -602,7 +620,10 @@ final class TailnetSettings {
     }
 
     private static void openLogin(Main app){
-        String url=status().optString("loginUrl");
+        openLoginUrl(app,status().optString("loginUrl"));
+    }
+
+    private static void openLoginUrl(Main app,String url){
         if(url.isEmpty())return;
         try{app.startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(url)));}
         catch(Exception e){Toast.makeText(app,"未找到浏览器，可复制链接后手动打开",Toast.LENGTH_LONG).show();}
