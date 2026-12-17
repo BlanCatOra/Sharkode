@@ -335,6 +335,14 @@ final class DirectPreview {
     boolean stillPeer(){return channel!=null&&!push;}
     boolean lastDirect(){return channel!=null&&path.startsWith("P2P");}
     long packetAge(){return channel==null?-1:channel.firstPacketAge();}
+    boolean meshActive(){
+        Link link=active;
+        if(link==null)return false;
+        try{
+            JSONObject mesh=new JSONObject(link.peer.connectionProgress()).optJSONObject("mesh");
+            return mesh!=null&&mesh.optInt("phase",0)==4;
+        }catch(Exception ignored){return false;}
+    }
     boolean streaming(){return push&&window!=null;}
     private volatile boolean adapted;
     private int failures;

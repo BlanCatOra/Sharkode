@@ -30,9 +30,11 @@ final class TailnetSettings {
     private static final String ON_TIP="内置节点通过应用内嵌虚拟网络接口加入 tailnet，不创建系统 VPN，也不需要安装 Tailscale App。\n\n节点可在 tailnet 管理后台移除；移除后连接会中断，需要重新登录。若手机同时运行系统 Tailscale，建议只保留一个启用。";
     private static final String OFF_TIP="内置 Tailscale 在应用内直接接入 tailnet，不创建系统 VPN。开启后，连接电脑时会通过内嵌虚拟网络接口直连同一 tailnet 的设备。\n\n首次启用需要登录 tailnet：可使用 Auth Key，或在浏览器中完成登录。Auth Key 只用于本次登录，不会保存。";
     private static final ExecutorService worker=Executors.newSingleThreadExecutor();
-    private static final long POLL_MS=1000;
+    private static final long POLL_MS=1000,MESH_SETTLE_MS=9000;
     private static Main observed;
     private static boolean observing,wasRunning;
+    private static long runningSince;
+    private static int meshRetries;
     private static boolean browserLoginPending;
     private static String lastBrowserLoginUrl="";
     private static TextView summaryRow;
@@ -48,6 +50,17 @@ final class TailnetSettings {
             boolean running=status.optBoolean("enabled")&&"Running".equals(status.optString("state"));
             if(running!=wasRunning){
                 wasRunning=running;
+                runningSince=running?android.os.SystemClock.elapsedRealtime():0;
+                meshRetries=0;
+                reconnect(app);
+            }else if(running&&runningSince!=0&&android.os.SystemClock.elapsedRealtime()-runningSince>=MESH_SETTLE_MS
+                    &&meshRetries<2&&ConnectionPreference.selected(app)==ConnectionPreference.TAILSCALE
+                    &&app.watching()&&app.direct.lastDirect()&&!app.direct.meshActive()){
+                // The overlay can be Running before its first WireGuard handshake
+                // completes. Retry once the transport has settled so the active
+                // link is rebuilt with the mesh candidates instead of staying on fallback.
+                meshRetries++;
+                runningSince=android.os.SystemClock.elapsedRealtime();
                 reconnect(app);
             }
             app.main.postDelayed(this,POLL_MS);
@@ -136,7 +149,7 @@ final class TailnetSettings {
         boolean fresh=observed!=app;
         observed=app;observing=true;
         app.main.removeCallbacks(watch);
-        if(fresh)wasRunning=false;
+        if(fresh){wasRunning=false;runningSince=0;meshRetries=0;}
         else if(!wasRunning){
             JSONObject status=status();
             wasRunning=status.optBoolean("enabled")&&"Running".equals(status.optString("state"));
