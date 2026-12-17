@@ -65,7 +65,7 @@ require (
 	github.com/pion/stun/v4 v4.0.1
 	github.com/pion/transport/v5 v5.1.5
 	github.com/pion/turn/v5 v5.1.3 // indirect
-	github.com/wlynxg/anet v0.0.5 // indirect
+	github.com/wlynxg/anet v0.0.5
 	golang.org/x/crypto v0.59.0 // indirect
 	golang.org/x/mobile v0.0.0-20261202152028-1141fba19917 // indirect
 	golang.org/x/mod v0.43.0 // indirect

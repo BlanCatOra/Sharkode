@@ -4,6 +4,7 @@
 
 - Android 客户端在 Peer 内嵌 `tailscale.com/tsnet` 节点，设置页新增“内置 Tailscale”：支持 Auth Key 与浏览器登录、节点状态与地址显示、退出登录并清除节点状态；不创建系统 VPN。
 - 内置 Tailscale 连接后支持 Exit Node 选择与允许访问其局域网、接受子网路由并查看已学习网段、tailnet 设备列表、MagicDNS 名称查询；路由偏好保存在应用私有目录，相关能力仅作用于应用内嵌 socket。
+- 修复 Android 真机启动问题：通过 `anet` 为 tsnet 注册系统网卡枚举（Android 11+ 限制应用使用标准库 `net.Interfaces` 的 netlink 读取），并将 tsnet 日志目录固定到应用私有状态目录，避免缺少可用缓存目录时 `logpolicy` panic。
 - 补充 Tailscale 及新增传递依赖的第三方许可声明，APK 内置 `Peer-NOTICES.txt`。
 
 ## 2026-12-17 · 社区版公开

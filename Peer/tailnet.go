@@ -172,6 +172,16 @@ func StartTailnet(dir, hostname, controlURL, authKey string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	// Android has no usable user cache/temp directory by default, and
+	// logpolicy.LogsDir panics when none of its fallbacks exist. Keep tsnet's
+	// log state inside the app-private node directory.
+	logsDir := filepath.Join(dir, "logs")
+	if err := os.MkdirAll(logsDir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Setenv("TS_LOGS_DIR", logsDir); err != nil {
+		return err
+	}
 	host := tailnetHostname(hostname)
 	control := strings.TrimSpace(controlURL)
 	server := &tsnet.Server{
