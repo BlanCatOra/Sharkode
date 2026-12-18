@@ -1,49 +1,238 @@
 <a id="top"></a>
+<a id="english"></a>
 
-![Sharkode Community · 让你千里外的声音拥有一双手](docs/images/cover.png)
-
-<p align="center">
-  <strong><a href="https://sharkode.cn/">访问官网 ↗</a></strong>　·　
-  <a href="#start">快速开始</a>　·　
-  <a href="README.en.md">English</a>　·　
-  <a href="CONTRIBUTING.md">参与项目</a>
-</p>
-
-<p align="center">
-  <a href="#experience">使用场景</a>　·　
-  <a href="#architecture">系统架构</a>　·　
-  <a href="#first-frame">连接过程</a>　·　
-  <a href="#build">客户端构建</a>　·　
-  <a href="#source">源码地图</a>　·　
-  <a href="#credits">致谢</a>　·　
-  <a href="#contact">联系作者</a>
-</p>
+<details>
+<summary><strong>English</strong>　·　Expand the full README</summary>
 
 # Sharkode Community
 
-源码仓库　[GitHub](https://github.com/challmy/Sharkode)　·　[Gitee 码云](https://gitee.com/tyro-ch/sharkode-community)
+**Your laptop is at home. Codex needs an answer.**
 
-**用手机接手 Mac 和 Windows 上的 AI 编程任务。** Codex 或 Cursor 停下来等你确认时，点开提醒，回到原来的窗口。按住说一句「保留旧接口，先跑一遍测试」，松手校对后发送。代码和会话都留在电脑上。
+Sharkode lets you pick up a running Codex or Cursor session on your phone or tablet. Your code and tools stay on your Mac or Windows PC.
 
-> **仅限个人非商业使用** · 允许自行编译、修改和部署自用。商用须事先取得[书面授权](LICENSE.md)。服务地址与签名配置已替换为占位符，完整远控需要[配置自己的环境](#configure)。
+[Website](https://sharkode.cn/) · [Quick start](#en-start) · [Architecture](#en-architecture) · [Build](#en-build) · [Self-host](#en-configure) · [Source map](#en-source) · [Credits](#en-credits)
 
-<a id="experience"></a>
+## From a notification to a running test
 
-## 从一条提醒回到工作现场
+“Do we still need the old API?” Tap the notification to open the exact window where Codex asked. Scroll up to check the context, then hold to speak.
+
+> Keep the old API. Run the tests and show me which ones fail.
+
+![A voice draft beside the virtual keyboard and trackpad](docs/images/input-en.png)
+
+Review the draft before sending. Use the trackpad and virtual keyboard to fix a filename, or attach a screenshot from your phone.
+
+![Window and display picker beside the file transfer panel](docs/images/workspace-en.png)
+
+Switch between one window, the desktop and individual displays. Once the tests start, put your phone away. Follow the window to get questions, approval requests and completion alerts.
+
+![A task running in the Dynamic Island and a completed task on the Lock Screen](docs/images/activity-en.png)
+
+Task detection varies by desktop app and version. Notifications, voice input and Live Activities require the relevant services and system permissions.
+
+**Personal, non-commercial use only.** See the [license](LICENSE.md) for restrictions on business use and redistribution. Remote access requires [your own services and signing setup](#en-configure).
+
+<a id="en-architecture"></a>
+
+## How the devices connect
+
+![Direct WebRTC between a phone and computer, with cloud signaling and an optional video relay](docs/images/architecture-en.png)
+
+**How do the devices find each other?** [Cloud](Cloud/) verifies the account and device pairing, then exchanges connection details. [Peer](Peer/) uses WebRTC and ICE to test possible routes. [STUN](Peer/cmd/stun/) discovers public address mappings without carrying screen video.
+
+**Where does the video go?** The [Mac](Mac/) or [Windows](Windows/) host captures a window or display. Video travels directly between devices when possible. On restricted networks, a [video relay](Cloud/preview.go) can take over if policy permits. Input and video can follow different routes.
+
+<a id="en-first-frame"></a>
+
+## From connection to first frame
+
+![If permitted, relayed video can appear while direct paths are probed. The first usable direct frame triggers the switch.](docs/images/handoff-en.png)
+
+A route can be ready while the screen is still blank. If you are investigating a slow start, trace these three steps.
+
+1. **Find a path.** [Route detection](Peer/connection_progress.go) distinguishes LAN, public IPv6, IPv4 NAT traversal and virtual networks. Available interfaces determine which routes can be tested.
+2. **Show the first frame.** The [Apple viewer](Shared/PeerPreview.swift) and [Android viewer](Android/src/cn/sharkode/mobile/DirectPreview.java) handle direct connections, waiting and recovery. If allowed, relayed video can appear while the direct path is starting up.
+3. **Switch to direct video.** The viewer waits for a usable direct frame before switching. If input already feels responsive but the picture lags, check [frame assembly](Peer/video.go) and [Android decoding](Android/src/cn/sharkode/mobile/VideoDecoder.java).
+
+<a id="en-start"></a>
+
+## Quick start
+
+To use the app, visit the [Sharkode website](https://sharkode.cn/). To explore the code, install **Go 1.26.2** and Git. Run these two tests in a macOS or Linux shell without a phone or an account.
+
+```sh
+git clone https://github.com/challmy/Sharkode.git
+cd Sharkode
+(cd Peer && go test -count=1 -v -run '^TestConnection(Progress|Kinds)$' .)
+```
+
+`PASS` verifies connection progress and route classification. Real-world connectivity needs a separate test. You can also clone from [Gitee](https://gitee.com/tyro-ch/sharkode-community) and enter that checkout.
+
+From the repository root, start a local gateway with a temporary data directory.
+
+```sh
+cd Cloud
+PULSE_STATE="$(mktemp -d)" go run .
+```
+
+Check the gateway in a second terminal.
+
+```sh
+curl -i http://127.0.0.1:48700/health
+```
+
+**HTTP 204** means the gateway is responding. The admin service listens on `127.0.0.1:48701`. This check does not pair a device. Each run creates a fresh temporary directory.
+
+<details>
+<summary><strong>Run the Cloud, Peer and Windows test suites</strong></summary>
+
+Run these commands from the repository root.
+
+```sh
+(cd Cloud && go test ./...)
+(cd Peer && go test ./...)
+(cd Windows && go test ./...)
+```
+
+</details>
+
+<a id="en-build"></a>
+
+## Build the clients
+
+<details>
+<summary><strong>iPhone, iPad and Mac</strong></summary>
+
+Start at the repository root on a Mac with Xcode, XcodeGen, Python 3 and Go.
+
+```sh
+bash Tools/build-peer.sh
+python3 Tools/apple-project.py
+open PulseLink.xcodeproj
+```
+
+Choose `PulseLink` for iPhone or iPad and `PulseLink Host` for Mac. The [project generator](Tools/apple-project.py) resolves Sparkle 2.10.1 through SwiftPM by default. Alternatively, place a verified copy of that version in `ThirdParty/Sparkle.framework` before generating the project.
+
+For physical devices, configure your own development team, identifiers and capabilities. Grant Screen Recording and Accessibility permissions on the Mac.
+
+</details>
+
+
+<details>
+<summary><strong>Android client</strong></summary>
+
+Prepare JDK 21, Android SDK 35, Build Tools 35.0.0, NDK r27c and a local debug keystore. Set `ANDROID_HOME` and `ANDROID_NDK_HOME`. Install the tool versions pinned by the [Peer module](Peer/go.mod).
+
+```sh
+mobile=$(cd Peer && go list -m -f '{{.Version}}' golang.org/x/mobile)
+go install "golang.org/x/mobile/cmd/gomobile@$mobile"
+go install "golang.org/x/mobile/cmd/gobind@$mobile"
+export PATH="$(go env GOPATH)/bin:$PATH"
+bash Android/build-preview.sh
+```
+
+Find the arm64 debug APK in `build/android-preview/`. This repository includes the preview build process only.
+
+On Android, **Settings → Built-in Tailscale** runs an embedded [Tailscale](https://github.com/tailscale/tailscale) `tsnet` node inside the app. Sign in with an auth key or a browser login link to join your tailnet for the Tailscale direct path; it does not install the Tailscale app or occupy the system VPN slot. While connected, you can pick an Exit Node (optionally keeping its LAN reachable), accept subnet routes, inspect learned routes and the tailnet device list, and resolve MagicDNS names. These settings only affect the app's embedded socket, not system networking. Login state and routing preferences stay in app-private storage, and the node state is cleared when you sign out.
+
+</details>
+
+
+<details>
+<summary><strong>Windows client</strong></summary>
+
+```sh
+mkdir -p build
+(cd Windows && GOOS=windows GOARCH=amd64 go build -o ../build/host.exe .)
+```
+
+This produces the x64 host executable. Supply WebView2 and the video helper separately. See [Windows capture](Windows/window_windows.go).
+
+</details>
+
+<a id="en-configure"></a>
+
+## Connect to your own services
+
+Locate placeholders for service addresses, download checks and update keys.
+
+```sh
+git grep -n -E 'example[.]invalid|gateway.*example.*invalid|192[.]0[.]2[.]45|REPLACE_WITH_OWN'
+```
+
+- **Network.** Set up a gateway domain, TLS, direct discovery and STUN. Update client addresses and download validation rules together.
+- **Identity and updates.** Supply your own app identifiers and update signing keys. Keep pairing, permission and signature checks enabled. The included Apple root certificate verifies signatures.
+- **Optional services.** Configure login, mail, push notifications, voice and payments as needed. Product IDs and operational data are examples. Keep private keys and credentials outside the repository.
+
+This snapshot excludes official accounts, user data, production credentials and release pipelines. Self-hosted pairing, push and payments still need end-to-end verification.
+
+<a id="en-source"></a>
+
+## Source map
+
+| Area | Entry points |
+| --- | --- |
+| Apple client | [Main view](Phone/PhoneApp.swift) · [State](Phone/PhoneModel.swift) · [Widgets](Widgets/) · [Live Activities](LiveActivity/) |
+| Android client | [Main view](Android/src/cn/sharkode/mobile/Main.java) · [Connection card](Android/src/cn/sharkode/mobile/ConnectionCard.java) · [Frame timing](Android/src/cn/sharkode/mobile/VideoDeliveryClock.java) |
+| Desktop hosts | [Mac Host](Mac/Host.swift) · [Mac desktop](Mac/Desktop.swift) · [Windows](Windows/) · [Pilot](Experiments/Pilot/) |
+| Transport | [Peer](Peer/peer.go) · [ICE](Peer/pionice/) · [Apple protocol](Shared/Protocol.swift) |
+| Cloud and admin | [Gateway](Cloud/main.go) · [Task alerts](Cloud/task_watch.go) · [Admin API](Cloud/admin.go) · [Console assets](Web/console-kit/) |
+
+<a id="en-credits"></a>
+
+## Open source credits
+
+The sharks on the cover come from the app’s ASCII scene. Here are the projects behind the animation, networking and interface.
+
+| Project | How Sharkode uses it |
+| --- | --- |
+| [ASCII Sharks](https://github.com/stackedlol/ascii-sharks) · drewdi | Shark motion and character rendering. We adapted the species, grid density and pause behavior. [Scene](ThirdParty/SharkScene/scene.ts) · [Source and pinned revision](ThirdParty/SharkScene/SOURCE.md) · [MIT](ThirdParty/SharkScene/LICENSE) |
+| [DistortionWavesKit](https://github.com/Jakubantalik/Libraries.dev) · Jakub Antalik | Wave transitions and refraction on Apple devices. [SwiftUI and Metal source](ThirdParty/DistortionWavesKit/Sources/DistortionWavesKit/) · [MIT](ThirdParty/DistortionWavesKit/LICENSE) |
+| [Liquid Glass UI](https://liquidglass.onemorethink.dev/) | Visual and interaction inspiration, especially [Sweep](https://liquidglass.onemorethink.dev/docs/sweep) and [Action Button](https://liquidglass.onemorethink.dev/docs/action-button) |
+| [Pion WebRTC](https://github.com/pion/webrtc) · [Pion ICE](https://github.com/pion/ice) | Cross-platform real-time connections and route discovery. [Notices](ThirdParty/Peer-NOTICES.txt) · [ICE license](Peer/pionice/LICENSE) |
+| [Sparkle](https://github.com/sparkle-project/Sparkle) | macOS updates. [License](ThirdParty/Sparkle-LICENSE) |
+| [Tailscale](https://github.com/tailscale/tailscale) · tsnet | Embedded Android tailnet node that does not occupy the system VPN slot. [Notices](ThirdParty/Peer-NOTICES.txt) · [BSD-3-Clause](https://github.com/tailscale/tailscale/blob/main/LICENSE) |
+| [Apache ECharts](https://github.com/apache/echarts) · [Tom Select](https://github.com/orchidjs/tom-select) | Charts and filters for the admin console. [Assets and licenses](Web/console-kit/vendor/) |
+
+## Contact and contributing
+
+[Email TYRO](mailto:chtyro@icloud.com) · [Report an issue](https://github.com/challmy/Sharkode/issues/new/choose) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md)
+
+For connection issues, include both app versions, the network type and steps to reproduce. Redact accounts, pairing codes, tokens and private windows from screenshots.
+
+</details>
+
+<a id="zh"></a>
+
+![Sharkode Community · Control desktop AI coding sessions from your phone](docs/images/cover.png)
+
+# Sharkode Community
+
+**人离开了电脑，Codex 还在等你回一句话。**
+
+用手机或平板接着操作 Mac 和 Windows 上的 Codex、Cursor。代码、工具和对话都留在原来的电脑上。
+
+[访问官网](https://sharkode.cn/) · [快速开始](#start) · [系统架构](#architecture) · [客户端构建](#build) · [自建服务](#configure) · [源码地图](#source) · [致谢](#credits)
+
+## 从一条通知，到下一轮测试
+
+「旧接口还要保留吗？」轻点通知，回到 Codex 提问的那个窗口。往上翻两条消息，确认上下文，按住说话。
+
+> 保留旧接口。先跑一遍测试，把失败的用例列给我。
 
 ![语音草稿与虚拟键盘、触摸板](docs/images/input.png)
 
-**临时改一句话**　按住说话，松手检查草稿。要改变量名或路径时，切到虚拟键盘，用触摸板定位光标。
+松手后先看草稿。文件名听错了，就用触摸板定位，切到虚拟键盘改好再发。要复现一个问题，也可以直接从手机传张截图。
 
 ![切换窗口和显示器，以及向电脑传送附件](docs/images/workspace.png)
 
-**换个视角**　只看 Codex 或 Cursor，或者切到整块桌面和另一台显示器。需要补一份文件时，从手机选好附件传到电脑。
+从单个窗口切到整块桌面，或换一台显示器对照浏览器和编辑器。测试跑起来，就可以收起手机了。关注窗口后，需要补充信息、审批或任务完成时，手机会再提醒你。
 
 ![同一个任务在灵动岛显示运行中，完成后在锁屏显示结果](docs/images/activity.png)
 
-**等任务完成**　关注窗口后，可以接收回答、审批和完成提醒。上图取自 Apple 端演示画面，展示了实时活动的两种状态。
-
 任务识别能力随电脑端应用及其版本变化。通知、语音和实时活动需要相应的服务与系统权限。
+
+**仅限个人非商业使用。** 商用、企业内部使用及对外分发请参阅[许可条款](LICENSE.md)。完整远控需要[配置自己的服务和签名](#configure)。
 
 <a id="architecture"></a>
 
@@ -71,7 +260,7 @@
 
 ## 快速开始
 
-直接体验产品，请到 [Sharkode 官网](https://sharkode.cn/)。想研究连接逻辑，准备 **Go 1.26.2**，克隆仓库后运行两项测试，无需手机或账号。
+想直接使用，请到 [Sharkode 官网](https://sharkode.cn/)。想先看代码，准备 **Go 1.26.2** 和 Git，在 macOS 或 Linux 终端运行下面两项测试，无需手机或账号。
 
 ```sh
 git clone https://github.com/challmy/Sharkode.git
@@ -79,7 +268,7 @@ cd Sharkode
 (cd Peer && go test -count=1 -v -run '^TestConnection(Progress|Kinds)$' .)
 ```
 
-看到 `PASS` 表示连接进度与线路分类测试通过。国内也可以从 [Gitee](https://gitee.com/tyro-ch/sharkode-community) 克隆。
+看到 `PASS` 表示连接进度与线路分类测试通过，实际网络的直连表现仍需单独测试。也可以从 [Gitee](https://gitee.com/tyro-ch/sharkode-community) 克隆，进入对应仓库目录即可。
 
 接下来，在仓库根目录启动使用临时数据目录的本地网关。
 
@@ -99,7 +288,7 @@ curl -i http://127.0.0.1:48700/health
 <details>
 <summary><strong>运行 Cloud、Peer 和 Windows 模块测试</strong></summary>
 
-回到仓库根目录，依次运行。
+以下命令从仓库根目录运行。
 
 ```sh
 (cd Cloud && go test ./...)
@@ -113,13 +302,10 @@ curl -i http://127.0.0.1:48700/health
 
 ## 客户端构建
 
-[Apple 平台](#apple)　·　[Android](#android)　·　[Windows](#windows)　·　[接入自建服务](#configure)
+<details>
+<summary><strong>iPhone、iPad 与 Mac</strong></summary>
 
-<a id="apple"></a>
-
-### iPhone、iPad 与 Mac
-
-在装有 Xcode、XcodeGen 和 Go 的 Mac 上运行。
+回到仓库根目录。在装有 Xcode、XcodeGen、Python 3 和 Go 的 Mac 上运行。
 
 ```sh
 bash Tools/build-peer.sh
@@ -131,9 +317,11 @@ open PulseLink.xcodeproj
 
 真机运行需配置自己的开发团队、应用标识和能力。Mac 端还需获得屏幕录制、辅助功能等系统授权。
 
-<a id="android"></a>
+</details>
 
-### Android
+
+<details>
+<summary><strong>Android 客户端</strong></summary>
 
 准备 JDK 21、Android SDK 35、Build Tools 35.0.0、NDK r27c 和本地调试 keystore。设置 `ANDROID_HOME` 与 `ANDROID_NDK_HOME` 后，按 [Peer 模块](Peer/go.mod) 锁定的版本安装工具。
 
@@ -141,6 +329,7 @@ open PulseLink.xcodeproj
 mobile=$(cd Peer && go list -m -f '{{.Version}}' golang.org/x/mobile)
 go install "golang.org/x/mobile/cmd/gomobile@$mobile"
 go install "golang.org/x/mobile/cmd/gobind@$mobile"
+export PATH="$(go env GOPATH)/bin:$PATH"
 bash Android/build-preview.sh
 ```
 
@@ -148,9 +337,11 @@ Android 客户端内置 [Tailscale](https://github.com/tailscale/tailscale) `tsn
 
 在 `build/android-preview/` 查看 arm64 调试包。仓库只附带预览构建流程。
 
-<a id="windows"></a>
+</details>
 
-### Windows
+
+<details>
+<summary><strong>Windows 客户端</strong></summary>
 
 ```sh
 mkdir -p build
@@ -159,9 +350,11 @@ mkdir -p build
 
 这条命令生成 x64 主程序。运行所需的 WebView2 和视频助手需要另行准备，详见 [Windows 窗口采集](Windows/window_windows.go)。
 
+</details>
+
 <a id="configure"></a>
 
-### 接入自建服务
+## 接入自建服务
 
 先找到服务地址、下载校验规则与更新公钥占位符。
 
@@ -203,20 +396,14 @@ git grep -n -E 'example[.]invalid|gateway.*example.*invalid|192[.]0[.]2[.]45|REP
 | [Tailscale](https://github.com/tailscale/tailscale) · tsnet | Android 应用内嵌 tailnet 节点，不占用系统 VPN 槽位。[依赖声明](ThirdParty/Peer-NOTICES.txt) · [BSD-3-Clause](https://github.com/tailscale/tailscale/blob/main/LICENSE) |
 | [Apache ECharts](https://github.com/apache/echarts) · [Tom Select](https://github.com/orchidjs/tom-select) | 管理后台的趋势图和筛选控件。[第三方资源与许可](Web/console-kit/vendor/) |
 
-<a id="contact"></a>
-
 ## 联系作者
 
 [![给 TYRO 写信 · chtyro@icloud.com](docs/images/contact.png)](mailto:chtyro@icloud.com)
 
-**TYRO**　·　[chtyro@icloud.com](mailto:chtyro@icloud.com)　·　[个人使用与商业授权](LICENSE.md)
+[反馈问题](https://github.com/challmy/Sharkode/issues/new/choose) · [参与指南](CONTRIBUTING.md) · [变更记录](CHANGELOG.md)
 
 反馈连接问题时，请附上两端版本、网络类型和复现步骤。截图请先遮挡账号、配对码、令牌及私人窗口内容。
 
-## 参与项目
+---
 
-[![GitHub Stars](https://img.shields.io/github/stars/challmy/Sharkode?style=flat-square&color=c53816&label=GitHub%20Stars)](https://github.com/challmy/Sharkode/stargazers)
-
-如果 Sharkode 帮你在离开电脑后完成了一件事，欢迎点个 Star，也欢迎告诉我们你用它做了什么。
-
-[反馈问题](https://github.com/challmy/Sharkode/issues/new/choose)　·　[参与指南](CONTRIBUTING.md)　·　[变更记录](CHANGELOG.md)　·　[回到顶部 ↑](#top)
+[GitHub](https://github.com/challmy/Sharkode)　·　[Gitee](https://gitee.com/tyro-ch/sharkode-community)　·　[chtyro@icloud.com](mailto:chtyro@icloud.com)　　[![GitHub Stars](https://img.shields.io/github/stars/challmy/Sharkode?style=flat-square&color=c53816&label=GitHub%20Stars)](https://github.com/challmy/Sharkode/stargazers)
