@@ -52,6 +52,12 @@
 
 - 对齐中英文贡献指南中的问题反馈、PR 验证、许可和安全报告说明。连接问题需附两端版本和网络类型，不公开具体网络标识。参见 [#3](https://github.com/challmy/Sharkode/issues/3)。
 
+## 2026-12-19 · Android 内置 Tailscale 实验分支
+
+- 保留 BlanCat 的 #2 提交并同步主线的网络切换、直连恢复、后台暂停音频与网卡去重逻辑。内置节点默认关闭，仅供 `experimental/tailscale` 分支验证。
+- 系统虚拟网卡继续限制 UDP 目标地址。内置节点的出口与子网偏好只作用于自己的地址，和系统网卡同址时优先保留系统网卡。增加同址、路由偏好与发送限制回归测试。
+- 验证命令为在 Peer 目录运行 `go test ./...` 和 `go vet ./...`，在仓库根目录执行 `bash Android/build-preview.sh`。真机跨网切换、出口节点、子网和完整配对链路仍需测试。
+
 ## 2026-12-19 · 社区贡献者
 
 - README 新增中英文贡献者列表，链接到 BlanCat 的 Android 内置 Tailscale 实验分支（#2）和山川的协作模板（#57）。主线不包含 Android 内置 Tailscale；iOS 内置 Tailscale 已包含在主线。
@@ -82,6 +88,13 @@
 - #52 Android 在后台换网后清理切换状态，回到前台时再次检查，离线状态仍保留。
 - #56 Apple 客户端中转输入的三秒超时覆盖写入和等待回执，发送失败或取消时释放等待任务。
 - 验证方式为在 Peer 目录执行 `go test -race ./...`，在仓库根目录使用安装了 Swift 和 JDK 的 Mac 执行 `bash Tests/recovery.sh`。
+
+## 2026-12-17 · Android 内置 Tailscale
+
+- Android 客户端在 Peer 内嵌 `tailscale.com/tsnet` 节点，设置页新增“内置 Tailscale”：支持 Auth Key 与浏览器登录、节点状态与地址显示、退出登录并清除本地状态；不创建系统 VPN。
+- 内置 Tailscale 连接后支持 Exit Node 选择与允许访问其局域网、接受子网路由并查看已学习网段、tailnet 设备列表、MagicDNS 名称查询；路由偏好保存在应用私有目录，相关能力仅作用于应用内嵌 socket。
+- 修复浏览器登录入口不会自动拉起浏览器、MagicDNS 查询类型非法、Android 11+ 网卡枚举受限和 tsnet 日志目录不可用导致的启动问题。
+- 补充 Tailscale 及新增传递依赖的第三方许可声明，APK 内置 `Peer-NOTICES.txt`。
 
 ## 2026-12-17 · 完整双语 README
 

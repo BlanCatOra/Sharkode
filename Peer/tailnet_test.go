@@ -246,6 +246,10 @@ func TestTailnetCoexistsWithSystemOverlay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A system adapter must not inherit exit-node or subnet privileges.
+	if _, err = plain.WriteTo([]byte("probe"), &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 3478}); !errors.Is(err, errNonMeshDestination) {
+		t.Fatalf("system overlay lost destination filtering: %v", err)
+	}
 	_ = plain.Close()
 	if fake.calls != 0 {
 		t.Fatal("system overlay socket was routed into the embedded node")
@@ -715,5 +719,41 @@ func TestTailnetDNSResponseParser(t *testing.T) {
 	}
 	if _, err := parseDNSAddresses(packedFail); !errors.Is(err, errDNSQueryFailed) {
 		t.Fatalf("SERVFAIL error = %v, want %v", err, errDNSQueryFailed)
+	}
+}
+
+func TestTailnetExitNodeDoesNotChangeSystemOverlay(t *testing.T) {
+	embedded := netip.MustParseAddr("100.101.102.103")
+	system := netip.MustParseAddr("100.101.102.203")
+	node := &tailnetNode{state: tailnetRunningState, ip4: embedded, prefs: tailnetPrefs{ExitNodeID: "exit"}}
+	installFakeTailnet(t, node)
+	base := pathLab{ifs: []*transport.Interface{labInterface("tailscale0", system.String())}}
+	network, err := networkForLink(base, "", newPathPlanner())
+	if err != nil {
+		t.Fatal(err)
+	}
+	network.preference = "tailscale"
+	remote := w.ICECandidateStats{IP: "203.0.113.2"}
+	for _, local := range []netip.Addr{system, embedded} {
+		want := local == embedded
+		if network.PreferredICE(local.String(), remote.IP) != want ||
+			(network.pathKind(w.ICECandidateStats{IP: local.String()}, remote) == "mesh") != want {
+			t.Fatalf("unexpected exit-node selection for %s", local)
+		}
+	}
+}
+
+func TestTailnetDoesNotClaimSystemAddress(t *testing.T) {
+	ip := netip.MustParseAddr("100.101.102.103")
+	installFakeTailnet(t, &fakeTailnet{ips: []netip.Addr{ip}})
+	for _, name := range []string{"tailscale0", "rmnet_data0"} {
+		base := pathLab{ifs: []*transport.Interface{labInterface(name, ip.String())}}
+		r, err := networkForLink(base, "", newPathPlanner())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(r.interfaces) != 1 || r.owned[ip] || r.overlay[ip] != (name == "tailscale0") {
+			t.Fatalf("embedded node changed ownership of %s address on %s", ip, name)
+		}
 	}
 }

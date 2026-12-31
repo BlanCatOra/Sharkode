@@ -234,19 +234,18 @@ func networkForLink(base transport.Net, prefix string, policy *pathPlanner) (*ro
 			}
 		}
 	}
-	if prefix == "" {
-		node := currentOverlay()
-		if iface := tailnetInterface(node); iface != nil {
-			r.embedded, r.owned = node, make(map[netip.Addr]bool)
-			addrs, _ := iface.Addrs()
-			for _, addr := range addrs {
-				ip := interfaceIP(addr)
-				r.owned[ip], r.overlay[ip] = true, true
-			}
-			r.interfaces = append(r.interfaces, iface)
+	// Normalize system adapters before adding the synthetic node. The bind
+	// callback only receives an IP, so a system VPN or carrier adapter must
+	// keep ownership when its address overlaps the embedded node.
+	system := linkInterfaces(all, prefix)
+	systemIPs := make(map[netip.Addr]bool)
+	for _, iface := range system {
+		addrs, _ := iface.Addrs()
+		for _, addr := range addrs {
+			systemIPs[interfaceIP(addr)] = true
 		}
 	}
-	for _, iface := range linkInterfaces(all, prefix) {
+	for _, iface := range system {
 		name := strings.ToLower(iface.Name)
 		if strings.HasPrefix(name, "awdl") || strings.HasPrefix(name, "llw") {
 			continue
@@ -275,13 +274,32 @@ func networkForLink(base transport.Net, prefix string, policy *pathPlanner) (*ro
 		filtered := transport.NewInterface(iface.Interface)
 		for _, addr := range addrs {
 			ip := interfaceIP(addr)
-			if overlayAddress(ip) && !r.owned[ip] {
+			if overlayAddress(ip) {
 				filtered.AddAddress(addr)
 				r.overlay[ip] = true
 			}
 		}
 		if addresses, _ := filtered.Addrs(); len(addresses) > 0 {
 			r.interfaces = append(r.interfaces, filtered)
+		}
+	}
+	if prefix == "" {
+		node := currentOverlay()
+		if iface := tailnetInterface(node); iface != nil {
+			r.embedded, r.owned = node, make(map[netip.Addr]bool)
+			filtered := transport.NewInterface(iface.Interface)
+			addrs, _ := iface.Addrs()
+			for _, addr := range addrs {
+				ip := interfaceIP(addr)
+				if systemIPs[ip] {
+					continue
+				}
+				filtered.AddAddress(addr)
+				r.owned[ip], r.overlay[ip] = true, true
+			}
+			if addresses, _ := filtered.Addrs(); len(addresses) > 0 {
+				r.interfaces = append(r.interfaces, filtered)
+			}
 		}
 	}
 	return r, nil
