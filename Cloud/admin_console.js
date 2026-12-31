@@ -13,7 +13,7 @@ const badge = (u) =>
   '">' +
   status(u) +
   "</span>";
-const nav = {"friends":"好友邀请","sponsors":"广告管理","phone-announcement":"系统通知","updates":"版本更新提醒","overview": "运营总览", "accounts": "账户管理", "team": "团队与角色", "audit": "审计日志", "routes": "路由指标", "email-access": "登录方式", "devices": "绑定设备", "policy": "权益策略", "offers": "会员礼品码", "transactions": "订单管理", "mail": "电子通讯（Newsletter）", "editorial": "内容编辑", "support": "支持工单", "settings": "账户与设置"};
+const nav = {"friends":"好友邀请","sponsors":"广告管理","phone-announcement":"系统通知","updates":"版本更新提醒","overview": "运营总览", "accounts": "账户管理", "team": "团队与角色", "audit": "审计日志", "routes": "路由指标", "voice-usage":"语音控制", "email-access": "登录方式", "devices": "绑定设备", "policy": "权益策略", "offers": "会员礼品码", "transactions": "订单管理", "mail": "电子通讯（Newsletter）", "editorial": "内容编辑", "support": "支持工单", "settings": "账户与设置"};
 let section,
   epoch = 0,
   listing = 0,
@@ -66,7 +66,7 @@ function audit(log) {
 let span = 7;
 const recordConfig = {
   devices:{subject:"设备标识",states:{bound:"已绑定",revoked:"已解绑"},placeholder:"搜索设备标识或账号"},
-  transactions:{states:{valid:"未撤销",positive:"付费",zero:"零元",unknown:"待核实",revoked:"已撤销"},placeholder:"搜索交易号、商品或账号"},
+  transactions:{states:{revoked:"已撤销"},placeholder:"搜索交易号、商品或账号"},
   audit:{subject:"操作内容",states:{},placeholder:"搜索操作、备注或账号"}
 };
 const sourceLabels={friend:"好友邀请",lifetime:"永久买断",store:"App Store 订阅",gift:"礼品码兑换",admin:"后台赠送",unknown:"来源待核实",none:"无当前会员"};
@@ -113,7 +113,7 @@ const txPlans = [
 function txSummary(s,selected) {
   if (!s) return "";
   const money=Object.entries(s.Amounts).sort(([a],[b])=>a.localeCompare(b)).map(([code,value])=>'<span>'+(code==='CNY'?'CNY ':'')+txMoney(value,code)+'</span>');
-  const items=[["","全部",s.Positive+s.Zero+s.Unknown+s.Revoked],["positive","付费",s.Positive],["zero","零元",s.Zero],["unknown","待核实",s.Unknown],["revoked","已撤销",s.Revoked]];
+  if(selected==="revoked")return '<p class="tx-revoked-total">已撤销 '+num(s.Revoked)+' 笔，已从交易额中扣除。</p>';
   const plans=txPlans.filter(([sku])=>!sku.includes(".lifetime")||s.Plans?.[sku]).map(([sku,tier,label])=>{
     const count=s.Plans?.[sku]||0;
     return '<div class="tx-'+tier+'"><span>'+label+'</span><i aria-hidden="true"><b style="width:'+100*count/Math.max(1,s.Positive)+'%"></b></i><strong>'+num(count)+' 笔</strong></div>';
@@ -126,8 +126,7 @@ function txSummary(s,selected) {
   return '<div class="tx-overview"><div class="tx-totals"><span>付费交易额'+(s.RateDate?' · 折合人民币':'')+'</span><div>'+(total||detail||'<strong>—</strong>')+'</div>'+
     (total&&detail?'<div class="tx-original">'+detail+'</div>':'')+
     '<small>'+(note?note+'<br>':'')+'含安卓按档位匹配的金额，已排除撤销交易。</small></div>'+
-    '<div class="tx-breakdown" aria-label="付费交易笔数">'+plans+'</div></div>'+
-    '<div class="tx-counts">'+items.map(([key,label,n])=>'<button data-facet="'+key+'" aria-pressed="'+(selected===key)+'"><span>'+label+'</span><strong>'+num(n)+'</strong></button>').join("")+'</div>';
+    '<div class="tx-breakdown" aria-label="付费交易笔数">'+plans+'</div></div>';
 }
 function txDate(time) {
   if(time===253402300799000)return "永久";
@@ -156,7 +155,7 @@ function orderDetails(r) {
   return fields.map(([label,value])=>'<span>'+label+' <code>'+esc(value)+'</code></span>').join("");
 }
 async function purchaseHistory(box,user,page=1) {
-  box.textContent="正在读取交易记录…";
+  box.innerHTML=loadingPanel("正在读取交易记录…");
   try {
     const args=new URLSearchParams({owner:user,source:"all",sort:"purchase",page,pageSize:10});
     const {rows,total,summary}=await request("records/transactions?"+args);
@@ -198,20 +197,26 @@ function txRow(r,i) {
     '<td class="tx-more"><button class="quiet" aria-expanded="false" aria-label="展开交易详情" aria-controls="'+id+'" data-detail="'+id+'"></button></td></tr>'+
     '<tr hidden id="'+id+'" class="tx-detail"><td colspan="7"><div>'+orderDetails(r)+'</div></td></tr>';
 }
+function orderDates(){
+  return `<div class="tx-dates" role="group" aria-label="生效日期（北京时间）">
+    <div class="trend-switch">${[["all","全部"],["today","今天"],["yesterday","昨日"],["week","近 7 天"],["month","近 30 天"],["thisMonth","本月"],["lastMonth","上月"],["custom","自定义"]].map(([value,label])=>'<button data-range="'+value+'" aria-pressed="'+(value==="all")+'">'+label+'</button>').join("")}</div>
+    <form id="tx-period" hidden><input aria-label="起始日期" type="date" required> 至 <input aria-label="结束日期" type="date" required><button>查询</button></form>
+    <small>北京时间</small></div>`;
+}
 function records(kind) {
   const tx=kind==="transactions";
   const config=recordConfig[kind];
   const states=Object.entries(config.states);
-  $("#view").innerHTML='<div class="tools"><label>搜索<input id="record-search" type="search" maxlength="80" placeholder="'+config.placeholder+'"></label>'+
-    (kind==="transactions"?'<label>交易分类<select id="tx-source"><option value="orders">苹果与安卓</option><option value="android">安卓 · 支付宝</option><option value="store">App Store 订阅与买断</option><option value="gift">礼品码兑换</option><option value="all">全部交易</option></select></label>'+
-      '<label>会员方案<select id="tx-plan"><option value="">全部方案</option><option value="安卓时长会员">安卓时长会员</option>'+txPlans.map(([id,,label])=>'<option value="'+id+'">Pro '+label+'</option>').join('')+'</select></label>'+
-      '<label>排序<select id="tx-sort"><option value="purchase">购买或生效时间 · 最新优先</option><option value="priceDesc">同币种价格 · 从高到低</option><option value="priceAsc">同币种价格 · 从低到高</option></select></label>':'')+
+  $("#view").innerHTML=(tx?orderDates():"")+'<div class="tools"><label>搜索<input id="record-search" type="search" maxlength="80" placeholder="'+config.placeholder+'"></label>'+
+    (kind==="transactions"?'<label>交易分类<select id="tx-source"><option value="all">全部交易</option><option value="orders">苹果与安卓</option><option value="android">安卓 · 支付宝</option><option value="store">App Store 订阅与买断</option><option value="gift">礼品码兑换</option></select></label>'+
+      '<label>会员方案<select id="tx-plan"><option value="">全部方案</option><option value="安卓时长会员">安卓时长会员</option>'+txPlans.map(([id,,label])=>'<option value="'+id+'">Pro '+label+'</option>').join('')+'</select></label>':'')+
     (states.length?'<label>状态<select id="record-state"><option value="">全部状态</option>'+states.map(([k,v])=>'<option value="'+k+'">'+v+'</option>').join('')+'</select></label>':'')+
+    (tx?'<button type="button" id="tx-sort" value="purchase">生效时间 ↓</button>':'')+
     '</div>'+(tx?'<section class="tx-summary" aria-label="筛选结果汇总" aria-live="polite"></section>':'')+
-    '<div class="table-wrap"><table><thead><tr>'+(tx?'<th>会员方案</th><th>交易金额</th><th>所属账号</th><th>交易来源</th><th>状态</th><th>购买 / 生效时间（北京）</th><th>操作</th>':
+    '<div class="table-wrap"><table><thead><tr>'+(tx?'<th>会员方案</th><th>交易金额</th><th>所属账号</th><th>交易来源</th><th>状态</th><th id="tx-time-head" aria-sort="descending">生效时间</th><th>操作</th>':
     '<th>'+config.subject+'</th><th>所属账号</th><th>'+(kind==="audit"?"操作时间":"状态")+'</th>')+'</tr></thead><tbody id="record-rows"></tbody></table></div>'+
     pagerHTML();
-  let currentPage=1;
+  let currentPage=1,period=null,calendar;
   if(tx){
     const tools=$("#view .tools");
     for(const label of tools.querySelectorAll("label")){
@@ -219,7 +224,14 @@ function records(kind) {
       control.setAttribute("aria-label",label.firstChild.textContent);
       label.firstChild.remove();
     }
-    $("#view").prepend($(".tx-summary"));
+    const panel=document.createElement("div");
+    panel.className="income-panel";
+    panel.innerHTML='<section class="income-calendar" aria-label="收入日历"></section>';
+    panel.append($(".tx-summary"));
+    $(".tx-dates").after(panel);
+    calendar=incomeCalendar($(".income-calendar"),range=>{
+      setPeriod("grid",range);reset();
+    });
 
     $("#record-search").placeholder="搜索账号、交易号或商品";
   }
@@ -227,18 +239,22 @@ function records(kind) {
   async function read(){
     const version=++listing;
     const args=new URLSearchParams({q:$("#record-search").value, state:$("#record-state")?.value||"",page:currentPage,pageSize:pagerSize(kind)});
-    if(kind==="transactions")for(const key of ["source","plan","sort"])args.set(key,$("#tx-"+key).value);
+    if(tx){
+      for(const key of ["source","plan","sort"])args.set(key,$("#tx-"+key).value);
+      args.set("calendar","1");
+      if(period)for(const [k,v] of Object.entries(period))args.set(k,v);
+    }
     const current=()=>section===kind&&version===listing;
 
-    $("#record-rows").setAttribute("aria-busy","true");msg("");
+    loadTable($("#record-rows"));$("#record-rows").setAttribute("aria-busy","true");msg("");
     try {
       const out=await request("records/"+kind+"?"+args);
       if(!current())return;
       const stamp=t=>esc(new Date(t).toLocaleString("zh-CN",{hour12:false}));
       if(tx){
-        const summary=$(".tx-summary"),focused=summary.contains(document.activeElement);
+        const summary=$(".tx-summary");
         summary.innerHTML=txSummary(out.summary,args.get("state"));
-        if(focused)summary.querySelector('[aria-pressed="true"]')?.focus({preventScroll:true});
+        calendar.update(out.summary);
       }
       $("#record-rows").innerHTML=out.rows.length?out.rows.map(tx?txRow:r=>'<tr><td class="record-text">'+esc(r.Description)+'</td><td>'+
        (r.User?'<button class="user" data-owner="'+esc(r.User)+'">'+esc(r.User)+'</button>':'全局')+'</td><td>'+
@@ -246,17 +262,66 @@ function records(kind) {
        '<tr><td class="empty" colspan="'+(tx?7:3)+'">'+(tx||args.get("q")||args.get("state")?'没有匹配记录，可重置筛选':'暂无'+nav[kind]+'记录')+'</td></tr>';
       if(currentPage>1&&!out.rows.length){currentPage=Math.max(1,Math.ceil(out.total/out.pageSize));return read()}
       updatePager(currentPage,out.total);
-    }catch(e){if(current()){msg(e.message);if(tx)$(".tx-summary").replaceChildren();$("#record-rows").replaceChildren()}}
+    }catch(e){if(current()){msg(e.message);if(tx){calendar.update(null);$(".tx-summary").replaceChildren();}$("#record-rows").replaceChildren()}}
     finally{if(current())$("#record-rows").setAttribute("aria-busy","false")}
   }
-  const reset=()=>{currentPage=1;read()};
-  const clear=document.createElement("button");clear.textContent="重置筛选";clear.onclick=()=>{$("#record-search").value="";if(states.length)$("#record-state").value="";if(tx){$("#tx-source").value="orders";$("#tx-plan").value="";$("#tx-sort").value="purchase";}clearTimeout(timer);reset()};$("#view .tools").append(clear);
+  const reset=()=>{clearTimeout(timer);currentPage=1;read()};
+  const clear=document.createElement("button");clear.textContent="重置筛选";
+  clear.onclick=()=>{
+    $("#record-search").value="";
+    if(states.length)$("#record-state").value="";
+    if(tx){
+      $("#tx-source").value="all";$("#tx-plan").value="";
+      sortByTime(false);$("#tx-period").reset();setPeriod("all");
+    }
+    reset();
+  };
+  $("#view .tools").append(clear);
   $("#record-search").oninput=()=>{listing++;clearTimeout(timer);timer=setTimeout(reset,180)};
   if(states.length)$("#record-state").onchange=reset;
-  if(tx)$(".tx-summary").onclick=e=>{
-    const button=e.target.closest("[data-facet]");
-    if(button){$("#record-state").value=button.dataset.facet;clearTimeout(timer);reset()}
-  };
+  function sortByTime(oldest){
+    const btn=$("#tx-sort");
+    btn.value=oldest?"purchaseAsc":"purchase";
+    btn.textContent="生效时间 "+(oldest?"↑":"↓");
+    btn.title=oldest?"最早在前，点击切换为最新在前":"最新在前，点击切换为最早在前";
+    btn.setAttribute("aria-label","生效时间，"+btn.title);
+    $("#tx-time-head").setAttribute("aria-sort",oldest?"ascending":"descending");
+  }
+  function setPeriod(key,range=null){
+    period=range;
+    calendar.period(range,key==="grid");
+    for(const b of document.querySelectorAll(".tx-dates [data-range]"))b.setAttribute("aria-pressed",String(b.dataset.range===key));
+    $("#tx-period").hidden=key!=="custom";
+  }
+  if(tx){
+    sortByTime(false);
+    $("#tx-sort").onclick=()=>{sortByTime($("#tx-sort").value==="purchase");reset()};
+    const form=$("#tx-period"),[start,end]=form.querySelectorAll("input");
+    start.max=end.max=lastDays(1).end;
+    form.onsubmit=e=>{
+      e.preventDefault();
+      const span=(Date.parse(end.value)-Date.parse(start.value))/86400000;
+      if(span<0||span>=90){msg("请选择连续 1 至 90 天。");return}
+      setPeriod("custom",{start:start.value,end:end.value});reset();
+    };
+    $(".tx-dates").onclick=e=>{
+      const key=e.target.dataset.range;
+      if(!key)return;
+      if(key==="custom"){
+        form.hidden=false;start.value=period?.start||lastDays(7).start;end.value=period?.end||lastDays(1).end;
+        start.focus();return;
+      }
+      const today=lastDays(1).end,first=today.slice(0,8)+"01";
+      if(key==="thisMonth"||key==="lastMonth"){
+        const last=dayString(Date.parse(first)-86400000);
+        setPeriod(key,key==="thisMonth"?{start:first,end:today}:{start:last.slice(0,8)+"01",end:last});
+        reset();return;
+      }
+      const yesterday=lastDays(2).start;
+      setPeriod(key,key==="all"?null:key==="yesterday"?{start:yesterday,end:yesterday}:lastDays({today:1,week:7,month:30}[key]));
+      reset();
+    };
+  }
   for(const field of document.querySelectorAll("#view select[id^=tx-]"))field.onchange=reset;
   $("#record-rows").onclick=async e=>{
     const detail=e.target.closest("[data-detail]");
@@ -283,7 +348,7 @@ function records(kind) {
 async function loadRows() {
   const token = ++listing,
     params = new URLSearchParams({ q: accountQuery, status: filter, page: String(page),pageSize:pagerSize("accounts"),sort:accountSort,source:memberSource,from:registeredFrom,to:registeredTo });
-  $("#rows").setAttribute("aria-busy", "true");
+  loadTable($("#rows"));$("#rows").setAttribute("aria-busy", "true");
   try {
     const s = await request("accounts?" + params);
     if (token !== listing || section !== "accounts") return;
@@ -318,10 +383,18 @@ async function loadRows() {
     accountPager(page,s.Total);
     msg("");
   } catch (e) {
-    if (token === listing && section === "accounts") msg(e.message);
+    if (token === listing && section === "accounts") { $("#rows .sk-row")?.remove(); msg(e.message); }
   } finally {
     if (token === listing && section === "accounts") $("#rows").removeAttribute("aria-busy");
   }
+}
+function loadingPanel(label){
+  return '<div class="sk-panel" role="status" aria-label="'+esc(label)+'"><i></i><i></i><i></i><i></i></div>';
+}
+function loadTable(body){
+  if(body.rows.length)return;
+  const columns=body.closest('table').tHead.rows[0].cells.length;
+  body.innerHTML='<tr class="sk-row"><td colspan="'+columns+'">'+loadingPanel("正在加载列表")+'</td></tr>';
 }
 function accounts() {
   $("#view").innerHTML =
@@ -388,6 +461,8 @@ function profile(u,panel="summary") {
       ["剩余次数", num(u.Credits)],
       ["累计发送", num(u.Confirmed)],
       ["绑定设备", num(u.Devices)],
+      ...watchDetails(u.RouteWeek),
+      ...(u.RelayToday ? [["今日中转时长",lineDuration(Math.floor(u.RelayToday.Micros/1e6))],["今日中转下行",volume(u.RelayToday.Bytes)],["今日最近中转操作",u.RelayToday.LastInput?beijing(u.RelayToday.LastInput*1000):"暂无上报"]] : []),
       ["赠送权益到期", date(u.GrantUntil)],
       ["订阅到期", date(u.SubscriptionUntil)],
       ["限额执行", u.Enforced ? "已开启" : "未开启"],
@@ -515,7 +590,7 @@ async function openAccount(name,panel="summary") {
   const version = ++detailVersion;
   selected = name;
   $("#detail-title").textContent = name;
-  $("#profile").textContent = "正在读取账号…";
+  $("#profile").innerHTML=loadingPanel("正在读取账号…");
   $("#detail-note").textContent = "";
   if (!$("#detail").open) $("#detail").showModal();
   try {
@@ -681,8 +756,8 @@ function policy(s) {
   const modes={"":"所有用户可用",pro:"仅 Pro 会员可用",off:"所有用户禁用"};
   const relay=document.createElement("section");
   relay.className="panel";
-  relay.innerHTML='<h2>智能中转</h2><p>优先尝试直连。仅在直连不可用时，允许以下账号通过服务器传输画面。</p>'+
-    Object.entries(modes).map(([value,title])=>'<label class="relay-choice"><input type="radio" name="relayMode" value="'+value+'"><span>'+title+'<small>'+({"":"保持当前兼容性，所有账号均可回退。",pro:"免费账号只能直连。订阅、永久和获赠的有效 Pro 均可中转。",off:"直连失败时，所有账号均无法查看远程画面。"}[value])+'</small></span></label>').join("")+
+  relay.innerHTML='<h2>官方画面中转</h2><p>官方画面中转权限与用户自建节点分别设置。</p>'+
+    Object.entries(modes).map(([value,title])=>'<label class="relay-choice"><input type="radio" name="relayMode" value="'+value+'"><span>'+title+'<small>'+({"":"保持当前兼容性，所有账号均可回退。",pro:"仅有效 Pro 可使用官方中转，独立设置私有节点权限。",off:"所有账号停用官方中转，仍可直连或使用获准的私有节点。"}[value])+'</small></span></label>').join("")+
     '<p>只限制画面。登录、绑定、直连协商和控制指令保持可用。旧版可能反复重连，两端均为旧版的未标记截图可能仍有流量。</p>';
   const save=rules.querySelector("button.primary");
   rules.insertBefore(relay,save);
@@ -691,6 +766,27 @@ function policy(s) {
   sky.className="panel";
   sky.innerHTML='<h2>Skydive 实时传音</h2><label class="toggle"><input type="checkbox" id="SkydiveProOnly">Skydive 实时传音仅限 Pro</label><p>关闭时，所有账号均可使用。开启后，仅 Pro 会员可以进入实时传音。普通语音指令不受影响。</p><p>手机端须支持此策略。安卓从 0.8.47 起支持，旧版客户端不受此限制。</p>';
   rules.insertBefore(sky,save);
+  const nodePolicy=document.createElement("section");
+  nodePolicy.className="node-policy";
+  nodePolicy.innerHTML='<h2>私有中转</h2><p>用户自备服务器，按账号限制可绑定的节点数。每次连接只使用选中的一台。</p>';
+  relay.append(nodePolicy);
+  const nodeTiers=["Free","Pro"].map((tier,i)=>{
+    const title=i?"Pro 会员":"免费用户",key="PrivateRelay"+tier;
+    const oldOn=!["off",i?"free":"pro"].includes(config.PrivateRelayMode);
+    const oldLimit=config[key]||(i?16:1);
+    const row=document.createElement("div");
+    row.className="node-tier";
+    row.innerHTML='<label><input type="checkbox" role="switch">'+title+'</label>'+
+      '<label>每个账号<input type="number" min="1" max="100" step="1" required aria-label="'+title+'私有节点上限">台</label>';
+    const [on,limit]=row.querySelectorAll("input");
+    on.checked=oldOn;
+    limit.value=oldLimit;
+    on.onchange=()=>{if(!on.checked&&!limit.validity.valid)limit.value=oldLimit;limit.disabled=!on.checked;};
+    on.onchange();
+    nodePolicy.append(row);
+    return {title,key,on,limit,oldOn,oldLimit};
+  });
+  nodePolicy.insertAdjacentHTML("beforeend","<p>每组可设 1–100 台。调低上限后按绑定顺序保留可用节点，超出的配置不删除。停用后不再签发新凭证，已建立的连接可能继续。</p>");
   const panels=Array.from(rules.querySelectorAll(":scope > section"));
   const quotaPanel=document.createElement("div");
   rules.prepend(quotaPanel);
@@ -772,6 +868,15 @@ function policy(s) {
         body[g][k] = $("#" + g + k + "All").checked ? -1 : Number($("#" + g + k).value);
     }
     const differences=[];
+    const [freeOn,proOn]=nodeTiers.map(t=>t.on.checked);
+    body.PrivateRelayMode=freeOn?(proOn?"":"free"):(proOn?"pro":"off");
+    for(const {title,key,on,limit,oldOn,oldLimit} of nodeTiers){
+      const n=limit.valueAsNumber;
+      if(!Number.isInteger(n)||n<1||n>100){showPolicyTab("relay");msg("每个账号可设 1–100 台私有节点");return}
+      body[key]=n;
+      const format=(enabled,value)=>enabled?value+" 台":"停用（保留 "+value+" 台）";
+      if(on.checked!==oldOn||n!==oldLimit)differences.push([title+" · 私有中转",format(oldOn,oldLimit),format(on.checked,n)]);
+    }
     body.RelayMode=rules.elements.relayMode.value;
     if(body.RelayMode!==(config.RelayMode||""))differences.push(["智能中转",modes[config.RelayMode||""],modes[body.RelayMode]]);
     body.CustomTasks=true;body.Tasks={};body.TaskRemindersProOnly=all.checked;
@@ -862,7 +967,7 @@ function mailPanel(data) {
     event.preventDefault();
     const title=form.elements.title.value.trim(), body=form.elements.body.value.trim();
     if(!title || !body)return;
-    const current=++generation,id=crypto.randomUUID();review.textContent="正在生成邮件预览…";
+    const current=++generation,id=crypto.randomUUID();review.innerHTML=loadingPanel("正在生成邮件预览…");
     let preview,fresh;
     try{[preview,fresh]=await Promise.all([request("mail/preview",{title,body}),request("mail")])}catch(e){if(current===generation)review.textContent=e.message;return}
     if(current!==generation)return;
@@ -910,7 +1015,7 @@ async function route() {
     accounts();
     return;
   }
-  $("#view").textContent = "正在载入…";
+  $("#view").innerHTML=loadingPanel("正在载入…");
   try {
     if(section==="friends"){
       const data=await request("friends");
@@ -979,8 +1084,11 @@ async function route() {
     }
     if(section==="email-access"){const data=await request(section);if(v===epoch)emailAccessPanel(data);return;}
     if(section==="mail"){const data=await request("mail");if(epoch===v)mailPanel(data);return;}
-    const s = await request(["overview","routes"].includes(section) ? ledgerQuery() : "configuration");
-    if (epoch === v) ({ overview:ledgerOverview,routes:ledgerRoutes, policy, offers })[section](s);
+    if(section==="voice-usage"){const data=await request(section);if(v===epoch)voicePanel(data);return;}
+    if(section==="routes"){ledgerRoutes();return;}
+    if(section==="overview"){await loadOverview();return;}
+    const s = await request("configuration");
+    if (epoch === v) ({ policy, offers })[section](s);
   } catch (e) {
     if (epoch === v) {
       $("#view").textContent = "";
@@ -1018,7 +1126,7 @@ async function friendsPanel() {
   box.className="panel";
   box.style.marginTop="24px";
   box.id="friend-settings";anchor.after(box);
-  box.textContent="正在读取好友邀请…";
+  box.innerHTML=loadingPanel("正在读取好友邀请…");
   async function refresh(){
     try{
       const {rules:p,list}=await request("friends");
@@ -1136,4 +1244,88 @@ function friendActivity({rules,list}) {
   }
   list.sort((a,b)=>b.At-a.At);
   render(1);
+}
+
+let voiceMode="pilot", voiceSpan=7, voiceTrend="Users";
+function voicePanel({modes,speech}){
+  const pilot=voiceMode==="pilot", a=modes[voiceMode], days=a.Days.slice(-voiceSpan);
+  const pct=(x,y)=>y?(100*x/y).toFixed(1)+"%":"—";
+  const average=(x,y)=>y?(x/y).toFixed(1):"—";
+  const button=(key,value,label,selected)=>`<button type="button" data-${key}="${value}" aria-pressed="${selected===value}">${label}</button>`;
+  const row=(label,value)=>`<div class="vu-line"><span>${label}</span><strong>${value}</strong></div>`;
+  const tile=(name,value,detail)=>`<div><span>${name}</span><b>${value}</b><small>${detail}</small></div>`;
+  const max=Math.max(1,...days.map(d=>d[voiceTrend]));
+  const split=[["免费",a.Free],["Pro（含赠送）",a.Pro],["永久 Pro",a.Lifetime]];
+  const steps=[["进入模式",a.OpenUsers],["电脑就绪",a.ReadyUsers],["开始传音",a.PressUsers],["电脑收到音频",a.Users]];
+  if(pilot)steps.push(["收到完成回执",a.DoneUsers]);
+  const bars=(values,total)=>values.map(([k,n])=>`<div>${row(k,num(n)+" · "+pct(n,total))}<div class="vu-track"><i style="width:${total?100*n/total:0}%"></i></div></div>`).join("");
+  const root=$("#view");
+  root.innerHTML=`<section class="vu">
+    <style>
+    .vu{font-variant-numeric:tabular-nums;color:var(--ink);display:grid;gap:18px;min-width:0}
+    .vu .vu-line,.vu .vu-toolbar{display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap}
+    .vu .vu-box,.vu .vu-kpis{border:1px solid var(--line);border-radius:18px;padding:20px;min-width:0}
+    .vu .vu-kpis,.vu .vu-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:18px}
+    .vu .vu-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+    .vu .vu-kpis b{display:block;font-size:clamp(24px,3vw,40px);letter-spacing:-.04em;margin:6px 0}
+    .vu h3{font-size:17px;margin:0 0 12px}.vu small,.vu span,.vu p{font-size:13px;color:var(--quiet)}
+    .vu p{margin:8px 0 0;line-height:1.7}.vu .vu-line{padding:7px 0;font-size:14px}
+    .vu button{font:inherit;font-size:14px;padding:7px 14px;background:var(--soft);border:0;color:var(--ink);border-radius:22px;cursor:pointer}
+    .vu button[aria-pressed=true]{background:var(--ink);color:var(--paper)}
+    .vu .vu-track{height:6px;background:var(--active);border-radius:6px;margin-bottom:9px}
+    .vu i{background:var(--ink);height:100%;display:block;border-radius:6px}
+    .vu .vu-bars{display:flex;gap:3px;height:144px;border-bottom:1px solid var(--line);margin-top:16px}
+    .vu .vu-bars button{display:flex;align-items:flex-end;justify-content:center;flex:1;min-width:0;padding:0;background:transparent;border-radius:0;height:100%}
+    .vu .vu-bars i{width:min(76%,46px);border-radius:5px 5px 0 0}.vu .vu-bars button:is(:hover,:focus) i{background:#159d88}
+    .vu input{max-width:104px;font:inherit;color:inherit;background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:5px}
+    @media(max-width:900px){.vu .vu-kpis{grid-template-columns:1fr 1fr}.vu .vu-grid{grid-template-columns:1fr}}
+    </style>
+    <div class="vu-toolbar"><div>${button("mode","pilot","Pilot",voiceMode)} ${button("mode","skydive","SkyDive",voiceMode)}</div>
+    <small>${a.Since?"首次上报 "+esc(a.Since):"尚未收到新版客户端数据"} · 北京时间</small></div>
+    ${pilot?`<div class="vu-box"><h3>Pilot 云端听写 · 本月</h3>${speech?
+      `<div class="vu-line"><b style="font-size:34px;letter-spacing:-.04em">${num(speech.Requests)} <small>次请求</small></b><small>含旧版、访客及测试，按请求计数，不代表人数</small></div>`+
+      row("返回非空终稿 / 新增采样",speech.Recognized+" / "+speech.Samples+" · "+pct(speech.Recognized,speech.Samples))+
+      row("采样音频分钟数",(speech.Bytes/1920000).toFixed(2))+
+      '<div class="vu-line"><label>估算单价 <input type="number" id="vu-rate" min="0" step="any" placeholder="元 / 分钟"></label><strong id="vu-cost">未设置单价</strong></div><p>仅估算新增采样音频，按实际账单折算单价填写。预留请求包含可能未完成的调用，无法据此推算人数。</p>':"<p>听写汇总暂不可用</p>"}</div>`:""}
+    ${!a.Since?`<div class="vu-box"><h3>等待新版手机首次上报</h3><p>iOS 1.0.18（329）或安卓 0.8.70（79）起支持账号统计。进入 ${pilot?"Pilot":"SkyDive"} 后显示体验路径，电脑确认收到声音后计入使用人数。旧版无法追溯人数。</p></div>`:""}
+    <div style="display:${a.Since?"grid":"none"};gap:18px;min-width:0">
+    <div class="vu-kpis">
+    ${tile("体验账号",num(a.Users),"电脑确认收到声音")}
+    ${tile("今日使用",num(days.at(-1).Users),num(days.at(-1).Heard)+" 次传音")}
+    ${tile("累计使用",num(a.Heard),"人均 "+average(a.Heard,a.Users)+" 次")}
+    ${tile("跨日复用",pct(a.Returned,a.Users),num(a.Returned)+" 个账号跨天使用")}</div>
+    <div class="vu-box">
+    <div class="vu-toolbar"><div>${button("trend","Users","使用人数",voiceTrend)} ${button("trend","Heard","使用次数",voiceTrend)}</div>
+    <div>${[7,30].map(n=>button("span",n,n+" 天",voiceSpan)).join(" ")}</div></div>
+    <div class="vu-bars">${days.map((d,i)=>`<button data-day="${i}" aria-label="${d.Day}，${d.Users} 人，${d.Heard} 次"><i style="height:${d[voiceTrend]*100/max}%"></i></button>`).join("")}</div>
+    <div class="vu-line"><small>${days[0].Day.slice(5)}</small><strong id="vu-point"></strong><small>${days.at(-1).Day.slice(5)}</small></div>
+    </div>
+    <div class="vu-grid"><div class="vu-box"><h3>体验路径 · 去重账号</h3>${bars(steps,a.OpenUsers)}
+    <p>累计到达各阶段的账号占进入账号的比例。预检未回报时仍可尝试传音，各阶段人数可能不递减。</p></div>
+    <div class="vu-box"><h3>当前会员构成</h3>${bars(split,a.Users)}
+    <p>按当前有效权益分组，含体验及赠送，不代表实际购买人数。</p></div></div>
+    <div class="vu-grid"><div class="vu-box"><h3>传音质量</h3>
+    ${row("传音确认率",pct(a.Heard,a.Press))}${row("收到音频 / 发起",num(a.Heard)+" / "+num(a.Press))}
+    ${row("按下至首次音频回执",a.AckN?average(a.AckMS,a.AckN)+" ms":"—")}
+    <p>按住一次算一次发起，包含中途松手和未收到回执的尝试。</p></div>
+    <div class="vu-box"><h3>${pilot?"Pilot 执行结果":"SkyDive 统计范围"}</h3>
+    ${pilot?row("完成回执 / 已提交",a.Done+" / "+a.Submit+" · "+pct(a.Done,a.Submit))+row("失败 / 需补充 / 未知",[a.Failed,a.Input,a.Submit-a.Done-a.Failed-a.Input].join(" / "))+row("松手至完成回执",a.DoneN?average(a.DoneMS/1000,a.DoneN)+" 秒":"—"):"<p>声音直传电脑。能确认电脑收到音频，无法确认 ChatGPT 是否听懂或完成任务。此通道不使用 Pilot 云端听写。</p>"}</div></div>
+    </div>
+    <small>仅统计支持上报的手机端。数据按账号去重，断网、提前退出可能漏报。未采集语音、文字或画面。</small></section>`;
+  const redraw=()=>voicePanel({modes,speech});
+  root.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>{voiceMode=b.dataset.mode;redraw()});
+  root.querySelectorAll("[data-span]").forEach(b=>b.onclick=()=>{voiceSpan=+b.dataset.span;redraw()});
+  root.querySelectorAll("[data-trend]").forEach(b=>b.onclick=()=>{voiceTrend=b.dataset.trend;redraw()});
+  const show=d=>$("#vu-point").textContent=!a.Since||d.Day<a.Since?"暂无数据":d.Day.slice(5)+" · "+d.Users+" 人 / "+d.Heard+" 次";
+  root.querySelectorAll("[data-day]").forEach(b=>b.onclick=b.onfocus=b.onmouseenter=()=>show(days[b.dataset.day]));
+  show(days.at(-1));
+  const rate=$("#vu-rate");
+  if(rate){
+    rate.value=localStorage.getItem("voice-minute-rate")||"";
+    rate.oninput=()=>{
+      const ok=rate.value!==""&&rate.validity.valid;
+      $("#vu-cost").textContent=ok?"估算 ¥"+(speech.Bytes/1920000*Number(rate.value)).toFixed(2):"未设置单价";
+      localStorage.setItem("voice-minute-rate",ok?rate.value:"");
+    };rate.oninput();
+  }
 }

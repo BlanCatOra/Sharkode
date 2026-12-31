@@ -69,7 +69,8 @@ struct AppQuestion {
   func answer(_ text: String, now: ContinuousClock.Instant = .now) -> Launch? {
     guard at.duration(to: now) < .seconds(25), !Spoken.negated(text) else { return nil }
     let name = Spoken.strip(Spoken.clean(text), ["就选", "选择", "选", "就是", "是", "那个", "叫"])
-    if let app = Launch.resolve(name) { return app }
+    let matches = Launch.openingMatches(name)
+    if matches.count == 1, let app = matches.first { return app }
     let ordinals = ["一", "二", "三", "四"]
     for (i, app) in options.enumerated() {
       if ["第" + ordinals[i] + "个", "第" + ordinals[i], "第\(i+1)个", String(i + 1), ordinals[i]]

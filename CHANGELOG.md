@@ -1,14 +1,87 @@
 # 修改记录
 
-## 2026-12-17 · Android 内置 Tailscale
+## 未发布
 
-- Android 客户端在 Peer 内嵌 `tailscale.com/tsnet` 节点，设置页新增“内置 Tailscale”：支持 Auth Key 与浏览器登录、节点状态与地址显示、退出登录并清除节点状态；不创建系统 VPN。
-- 内置 Tailscale 连接后支持 Exit Node 选择与允许访问其局域网、接受子网路由并查看已学习网段、tailnet 设备列表、MagicDNS 名称查询；路由偏好保存在应用私有目录，相关能力仅作用于应用内嵌 socket。
-- 修复浏览器登录入口不会自动拉起浏览器的问题：生成登录链接后自动打开（“重新生成登录链接”同样自动打开），完成授权后自动回到连接状态。
-- 修复 MagicDNS 名称解析请求类型不合法导致 400 Bad Request: unknown DNS message type: TYPEAAAA 的问题，改用 LocalAPI 接受的 A / AAAA 查询。
-- 优化 MagicDNS 解析错误提示：不存在的名称显示“未找到该设备的 MagicDNS 记录”，查询失败或超时显示可读提示，不再在界面上暴露底层 LocalAPI 地址。
-- 修复 Android 真机启动问题：通过 `anet` 为 tsnet 注册系统网卡枚举（Android 11+ 限制应用使用标准库 `net.Interfaces` 的 netlink 读取），并将 tsnet 日志目录固定到应用私有状态目录，避免缺少可用缓存目录时 `logpolicy` panic。
-- 补充 Tailscale 及新增传递依赖的第三方许可声明，APK 内置 `Peer-NOTICES.txt`。
+- 将 Android 内置 Tailscale 实验分支同步至最新主线，保留内置节点、Exit Node、子网路由、MagicDNS 和连接测试，并接入主线新增的直连、私有中转与网络恢复逻辑。
+- Windows Canvas 在开启本机「共享其他 AI 窗口与摘要」和「共享 Antigravity 与 CLI 对话正文（只读）」后，补充显示 Codex 本机落盘会话（含已归档会话）的只读历史：在线会话自动去重，离线或服务未启动时也可查看，支持分页、增量读取、时间线搜索与常见凭据脱敏，不共享子代理和内部上下文，续聊仍需使用在线 Codex 会话。
+- 将 `CloudAccount.client` 的每主机最大 HTTP 连接数从默认值提升至 24，避免并发 `/pull` 槽位在 HTTP/1.1 环境下阻塞 `/reply` 与状态请求，并为 `SignalGate.accept` 补充非有限时间戳校验。
+- 修复 Mac `ReadingStream` 停流时 `VTCompressionSession` 与编码回调、码率属性更新的并发销毁竞态，并在取消打开中的流时补全 `stop()` 清理。
+- Cloud 网关跟踪各设备的活跃 `/pull` 状态，当曾在线的电脑连续离线超过 18 秒且无活跃拉取连接时，`/call` 立即返回 `504` 而不再阻塞等待完整超时，冷启动未知设备不受影响，并补充虚拟时钟单测。
+- Mac 端新增 `ProcessRunner` 子进程命令执行封装，运行期间并行排空 `stdout` 与 `stderr` 并限制保留字节上限，避免大输出写满管道导致假超时，并补充大输出、截断、取消与超时单次回调测试。
+- Canvas 支持从消息或输入框选取文字发往其他会话，保留原草稿与附件。发送结果不确定时只查询原请求。Windows 与 Mac 校验发送标识、目标和审批轮次。感谢 [@otaku-8bit](https://github.com/challmy/Sharkode/pull/73) 和 [@Ysev7n](https://github.com/challmy/Sharkode/pull/75)。
+- 全屏工具栏分开提供系统输入和电脑快捷键，更多菜单可调画质。Android 按设备分组显示运行通知，Apple 实时活动优先展示待回答、待审批任务。感谢 @otaku-8bit 的 [#65](https://github.com/challmy/Sharkode/pull/65) 和 [#72](https://github.com/challmy/Sharkode/pull/72)。
+- Windows Canvas 分别控制窗口摘要、本地历史、Claude Code 续聊与 ACP 访问。升级后请检查「连接与隐私」各项授权。保留 #70 的本地记录脱敏与读取限制。
+- 同步 Windows Pilot、Mac Pilot 实时语音、私有中转节点及客户端设置、管理后台统计与配套测试。自建节点配置见 [Relay](Relay/README.md)。
+
+- Core 在 iPhone、iPad 和 Duo 上支持全屏直接触控与局部放大。进入全屏后在「更多」切换触控方式，在「用户偏好」启用放大镜。
+- iOS 和 Android 横屏直接触控采用通高侧栏。左侧触摸板，右侧左右键各占一半，悬浮工具栏避开两侧。iPhone 横屏保留灵动岛安全区。
+- Mac 和 Windows 上报右键拖动能力，旧被控端保留普通右击。补充触控坐标、侧栏布局和设置页边缘手势测试。
+
+- Windows Canvas 可单独授权共享 Claude Code 和 Antigravity 本地对话正文，默认关闭。支持只读分页、增量读取与常见凭据脱敏。感谢 [@Ysev7n](https://github.com/challmy/Sharkode/pull/70)。
+
+- 修复 iPhone 设置详情页从左边缘右滑超过返回距离、松手后仍停在当前页的问题（[#67](https://github.com/challmy/Sharkode/issues/67)）。
+
+## 2026-12-23 · Android 直接触控和局部放大、Canvas 会话过滤
+
+- 采用 [@otaku-8bit 的 #64](https://github.com/challmy/Sharkode/pull/64) 并改为可选模式。在全屏「更多」切换触摸板或直接触控。点按定位、长按拖动，横屏为左侧触摸板和右侧鼠标键预留空间。配套桌面端支持按住右键拖动。松手、取消、失焦时释放，电脑端保留超时保护。
+- 采用 [#63](https://github.com/challmy/Sharkode/pull/63) 的局部放大镜。默认关闭，在「用户偏好」开启后，普通画面长按查看，全屏从「更多」单次使用。
+- 借鉴 [@snuffpic 的 #60](https://github.com/challmy/Sharkode/pull/60)，Mac 端过滤 Claude 上下文压缩摘要并按记录 UUID 去重。不重启本机代理进程。
+
+## 2026-12-23 · iOS 系统 VPN 手动直连
+
+- 修复 iPhone 通过 Surge 等系统 VPN 手动直连 Mac 时，地址解析成功却回退到服务器中转的问题。iOS 让系统为手填的 Tailnet 地址或 VPN 合成地址选择 UDP 出口，Mac 按需接收 VPN 交付到本机回环接口的连接请求。
+- 两端更新后，使用这类地址时可留空 UDP 端口。Mac 确认监听就绪后，iOS 才会尝试对应端口，连接仍需通过 ICE 校验。
+- 改善双栈 VPN 和多网卡的选路，避免对同一 VPN 目标重复发包。修复 Mac 重连复用源端口、内置 Tailscale 与手动直连提示重合，以及仅有回环监听时的协商问题。
+
+## 2026-12-22 · 高级直连设置
+
+- 感谢 [Kerwin (@JinHaocong)](https://github.com/JinHaocong) 贡献 [#62](https://github.com/challmy/Sharkode/pull/62)。在 iPhone、iPad、Android 的「设置 → 连接与画质 → 高级直连设置」中，可为已绑定电脑单独设置 IPv4、IPv6 或 DDNS。安卓请先切换至目标电脑。地址随本机绑定保存，支持恢复自动发现。
+- 端口留空使用协商结果。若已有公网 UDP 转发，请将外部端口映射到新版 Mac 或 Windows 被控端的 UDP 52918，在手机填写外部端口。电脑仅在对应协商时尝试监听，端口占用时保留原线路。
+- 检查地址解析不会发送控制指令。实际连通性由连接时的 ICE 校验确定，仅选中时标注手动线路。自动模式优先选择已验证的低延迟路径，延迟相差不超过 10 ms 时优先手动路径，保留自动发现与原有中转策略。
+
+## 2026-12-22 · 社区版同步
+
+- 同步 Canvas 会话、Pilot 工具、移动端指针与语音交互、直连恢复和运营统计。修复部分 MacBook 未显示合盖时长与开关的问题。
+- 补齐 Android 预览版的会话资源和第三方许可。保留社区版服务地址占位符和示例支付配置。
+
+## 2026-12-20 · 社区贡献者
+
+- 在 README 中英文贡献者列表中加入 @FuzzyLogic112，感谢其完善双语贡献指南（#58）。
+
+## 2026-12-19 · 中英文贡献指南
+
+- 对齐中英文贡献指南中的问题反馈、PR 验证、许可和安全报告说明。连接问题需附两端版本和网络类型，不公开具体网络标识。参见 [#3](https://github.com/challmy/Sharkode/issues/3)。
+
+## 2026-12-19 · 社区贡献者
+
+- README 新增中英文贡献者列表，链接到 BlanCat 的 Android 内置 Tailscale 实验分支（#2）和山川的协作模板（#57）。主线不包含内置 Tailscale。
+
+## 2026-12-19 · 贡献模板
+
+- 增加 PR 模板（改动范围、验证清单、未测平台，中英双语），与 CONTRIBUTING.md 的要求逐条对应。
+- 增加 issue 模板配置：关闭空白 issue，安全问题通过 HTTPS 链接指向贡献指南中的私下报告方式，另提供 Gitee 镜像反馈入口。
+
+## 2026-12-19 · Mac Host 325
+
+- 手机连接 Pilot 期间持续显示虚拟光标。处理任务时显示光环，点击后显示波纹，断开即隐藏。
+- 连续两到三步、目标明确的普通导航可由 Mac 本机完成。后续目标不明确时将剩余步骤交给模型。支持同一窗口内更正搜索词和结合上次点击位置理解相对方位。
+- 交互式 Chat 规划收到明确的结束标记后即可继续。模型等待超过 3 秒时提示当前状态，连续无进展的规划与重试共用 10 秒时限。增加分阶段耗时记录和模拟慢响应测试。
+
+## 2026-12-19 · Pilot 与直连体验
+
+- 同步 Mac Host 324、iOS 323 与 Android 77 的语音控制、字幕和屏幕涂鸦，以及桌面音频、全屏操作与连接恢复相关源码。
+- Pilot 对点击前短暂不可读的控件做有限重试，跳过 Host 自身不接收鼠标事件的浮层。多步任务在导航后重新核对剩余目标，避免把进入中间页面当成完成。
+- 同步网关流量统计、路由指标和运营界面。示例商品、账号、广告和服务地址沿用社区占位配置。
+- 构建与验证见 [Pilot 说明](Experiments/Pilot/README.md)。本次许可条款不变。
+
+## 2026-12-18 · 连接恢复与远程输入
+
+- #19、#35、#38 修复备用路径探测耗尽、无效应答关闭候选交换、端口映射暂时失败后无法重试的问题。
+- #36、#37 首帧等待期间只统计成功发出的关键帧请求，最多三次。丢弃完整帧后持续限频补救，收到可用关键帧后停止。
+- #20 按操作编号匹配回执，忽略迟到和重复的回执，超时清空待确认队列，不重放操作。
+- #52 Android 在后台换网后清理切换状态，回到前台时再次检查，离线状态仍保留。
+- #56 Apple 客户端中转输入的三秒超时覆盖写入和等待回执，发送失败或取消时释放等待任务。
+- 验证方式为在 Peer 目录执行 `go test -race ./...`，在仓库根目录使用安装了 Swift 和 JDK 的 Mac 执行 `bash Tests/recovery.sh`。
 
 ## 2026-12-17 · 完整双语 README
 

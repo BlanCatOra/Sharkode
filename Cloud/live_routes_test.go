@@ -38,3 +38,18 @@ func TestSeparatePictureReplies(t *testing.T) {
 		t.Fatal("stale screenshot replaced direct")
 	}
 }
+
+func TestLiveOwnerSeesEveryRelayDevice(t *testing.T) {
+	var m liveRoutes
+	for i := 0; i < 72; i++ {
+		m.observe("same", time.Unix(int64(i), 0).String(), "relay", int64(i))
+	}
+	if got := m.snapshot(); got["relay"] != 1 || len(got["relays"].([]relayRow)) != 50 {
+		t.Fatal("summary changed")
+	}
+	got := m.withProbes(nil, true)
+	rows := got["relays"].([]relayRow)
+	if got["relay"] != 1 || len(rows) != 72 || rows[0].Bytes != 71 || rows[71].Bytes != 0 {
+		t.Fatal("incomplete account list")
+	}
+}

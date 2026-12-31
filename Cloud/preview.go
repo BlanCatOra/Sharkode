@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"sync"
@@ -30,6 +31,7 @@ func (g *gateway) livePreview(w http.ResponseWriter, r *http.Request) {
 	host := role == "host"
 	user, status := g.authorizeDevice(r, host)
 	if status == 200 && directOnly(user) {
+		g.routes.live.relayIssue(user, r.PathValue("device"), "direct_required")
 		http.Error(w, "direct_required", http.StatusForbidden)
 		return
 	}
@@ -42,6 +44,8 @@ func (g *gateway) livePreview(w http.ResponseWriter, r *http.Request) {
 	}
 	access, ok := g.checkRelay(w, user, true)
 	if !ok {
+		g.routes.live.client(user, r.PathValue("device"), r, host)
+		g.routes.live.relayIssue(user, r.PathValue("device"), access.denied)
 		return
 	}
 	var tier atomic.Value
@@ -53,7 +57,11 @@ func (g *gateway) livePreview(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	socket, err := (&websocket.Upgrader{HandshakeTimeout: 5 * time.Second}).Upgrade(w, r, nil)
+	var hints http.Header
+	if host && g.media != nil && access.tier == "free" {
+		hints = http.Header{"X-Sharkode-Relay-Profile": {"economy"}}
+	}
+	socket, err := (&websocket.Upgrader{HandshakeTimeout: 5 * time.Second}).Upgrade(w, r, hints)
 	if err != nil {
 		return
 	}
@@ -101,14 +109,20 @@ func (g *gateway) livePreview(w http.ResponseWriter, r *http.Request) {
 	select {
 	case <-room.ready:
 	case <-time.After(6 * time.Second):
+		if r.Context().Err() == nil {
+			g.routes.live.relayIssue(user, r.PathValue("device"), "roomTimeout")
+		}
 		return
 	case <-room.done:
 		return
 	}
 	peer := room.peers[1-index]
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
 	go func() {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
+		defer cancel()
 		for {
 			select {
 			case <-room.done:
@@ -117,6 +131,7 @@ func (g *gateway) livePreview(w http.ResponseWriter, r *http.Request) {
 				g.routes.live.client(user, r.PathValue("device"), r, host)
 				current, err := g.relayAccess(user)
 				if err != nil || current.denied != "" {
+					g.routes.live.relayIssue(user, r.PathValue("device"), current.denied)
 					stop()
 					return
 				}
@@ -147,7 +162,11 @@ func (g *gateway) livePreview(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return
 		}
-		n, err := io.Copy(writer, reader)
+		var dst io.Writer = writer
+		if host && g.media != nil {
+			dst = mediaWriter{ctx: ctx, dst: writer, budget: g.media, tier: tier.Load().(string), renew: func() { peer.SetWriteDeadline(time.Now().Add(4 * time.Second)) }}
+		}
+		n, err := io.Copy(dst, reader)
 		if err != nil || writer.Close() != nil {
 			return
 		}
@@ -156,6 +175,8 @@ func (g *gateway) livePreview(w http.ResponseWriter, r *http.Request) {
 				room.delivered.Store(true)
 			}
 			now := time.Now()
+			g.watchSample(user, r.PathValue("device"), false, false, now)
+			g.tallyRelay(user, r.PathValue("device"), n, false, now)
 			g.recordDelivery(&usage, user, bizDate(now).Format(time.DateOnly), n, now, room.receipt.Load())
 			g.routes.live.observe(user, r.PathValue("device"), "relay", n)
 		}

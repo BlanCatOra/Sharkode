@@ -10,6 +10,14 @@ struct PulseHostApp: App {
     @StateObject private var host = Host(account: Host.storedAccount())
     @StateObject private var wake = WakePolicy()
     init() {
+        #if PILOT_HOST
+        PilotJournal.maintain()
+        LiveTrace.maintain()
+        if PilotClickProbe.available, let mode = CommandLine.arguments.dropFirst().first,
+           mode == "--pilot-test-clicks" || mode == "--pilot-test-marks" {
+            PilotClickTrial.runIsolated(compare: mode == "--pilot-test-marks")
+        }
+        #endif
         // Website builds formerly stored preferences in the sandbox container.
         let defaults=UserDefaults.standard, domain="org.example.community.host", marker="Sharkode.websitePreferencesMigrated"
         guard Bundle.main.bundleIdentifier == domain, !defaults.bool(forKey:marker) else{return}
@@ -68,11 +76,18 @@ private struct CompactWindowMigration: NSViewRepresentable {
 }
 
 private struct MenuControls: View {
+    #if PILOT_HOST
+    @ObservedObject private var pilot = RemotePilot.shared
+    #endif
     @Environment(\.locale) private var locale
     @ObservedObject var host: Host
     @Environment(\.openWindow) var openWindow
     var body: some View {
         Button(locale.interfaceText("打开 Sharkode")) { openWindow(id: "console"); NSApp.activate(ignoringOtherApps: true) }
+        #if PILOT_HOST
+        PilotProbeSwitch()
+        if pilot.owner != nil { Button("停止 Pilot  ·  " + pilot.shortcut) { pilot.close() } }
+        #endif
         if host.online { Button(locale.interfaceText("禁止连接")) { host.allow(false) } }
         Button(locale.interfaceText("退出 Sharkode")) { host.stop(); NSApp.terminate(nil) }
     }
@@ -80,6 +95,11 @@ private struct MenuControls: View {
 
 struct HostView: View {
     #if PILOT_HOST
+    @ObservedObject private var pilot = RemotePilot.shared
+    @State private var pilotHelp = false
+    @State private var configuringPilot = false
+    @State private var bindAfterPilot = false
+    @State private var pilotModel = ""
     @State private var showingPilot = Bundle.main.bundleIdentifier == "org.example.community.host.pilotdev" && CommandLine.arguments.contains("--pilot")
     #endif
     @State private var configuringSky=false
@@ -104,6 +124,11 @@ struct HostView: View {
     @State private var confirmUnlink = false
     @State private var unlinkError: String?
     @State private var lidHelp = false
+    @State private var wakeHelp = false
+    @State private var screenHelp = false
+    @State private var lidMinutes = 30
+    @State private var confirmLid = false
+    @State private var batteryLid = false
     @State private var accessReady = false
     @AppStorage("keepRunningOnClose") private var keepRunningOnClose = true
     @State private var loginStatus = SMAppService.mainApp.status
@@ -130,11 +155,6 @@ struct HostView: View {
                         }.foregroundStyle(.secondary)
                     }.lineLimit(1).truncationMode(.middle)
                     .help(host.cloudNote.isEmpty ? locale.interfaceText(statusLabel) : locale.interfaceText(host.cloudNote))
-                    #if PILOT_HOST
-                    Button { showingPilot=true } label: {
-                        Image(systemName:"sparkles").frame(width:32,height:32)
-                    }.buttonStyle(HostButtonStyle(role:.icon)).accessibilityLabel("Sharkode Pilot").help("Sharkode Pilot")
-                    #endif
                     Button { navigate(.settings) } label: {
                         Image(systemName:"gearshape").frame(width:32,height:32)
                     }.buttonStyle(HostButtonStyle(role:.icon)).accessibilityLabel(locale.interfaceText("设置")).help(locale.interfaceText("设置"))
@@ -144,17 +164,7 @@ struct HostView: View {
                 Spacer()
                 VStack(alignment:.leading,spacing:12) {
                     Text(locale.interfaceText("允许这台 Mac 连接")).font(.title2.weight(.medium))
-                    if Bundle.main.bundleIdentifier == "org.example.community.host.pilotdev" {
-                        HStack {
-                            Text("请授权 Sharkode Host Dev").font(.callout).foregroundStyle(.secondary)
-                            Spacer()
-                            Button("定位当前应用") {
-                                NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
-                            }.help(Bundle.main.bundlePath)
-                        }
-                    } else {
-                        Text(locale.interfaceText("两项权限就绪后，即可绑定设备。")).font(.callout).foregroundStyle(.secondary)
-                    }
+                    Text(locale.interfaceText("两项权限就绪后，即可绑定设备。")).font(.callout).foregroundStyle(.secondary)
                     permissionRow("屏幕录制", detail:"在 iPhone 上显示选中的窗口", allowed:screen, grant:grantScreen)
                     Divider()
                     permissionRow("辅助功能", detail:"在选中的窗口点按和输入", allowed:input, grant:grantInput)
@@ -278,6 +288,22 @@ struct HostView: View {
         }
         .onChange(of:phase) { _,new in if new == .active { refreshAccess() } }
     }
+    private func chooseAgentPath(_ kind:String) {
+        let panel=NSOpenPanel()
+        panel.canChooseDirectories=kind=="folders" || kind=="excluded"
+        panel.canChooseFiles = !panel.canChooseDirectories
+        panel.allowsMultipleSelection=true
+        panel.showsHiddenFiles=true
+        panel.prompt="确定"
+        panel.message=kind=="adapters" ? "仅选择可信的 ACP 程序。已知客户端（如 dsh、agy）将使用对应的 ACP 启动参数，其他程序直接启动。":kind=="imports" ? "选择含 user / assistant 消息的 JSONL 文件，仅供已配对手机阅读。":kind=="excluded" ? "隐藏该目录及其子目录的会话。":"允许已配对手机读取并继续此项目的对话。"
+        guard panel.runModal() == .OK else{return}
+        let paths=panel.urls.map{$0.resolvingSymlinksInPath().path}.filter{path in
+            if kind=="adapters"{return FileManager.default.isExecutableFile(atPath:path)}
+            if kind=="imports"{return path.lowercased().hasSuffix(".jsonl")}
+            return true
+        }
+        if !paths.isEmpty {host.updateAgentAccess(kind,paths:host.agentPaths(kind)+paths)}
+    }
     private func settingsGroup<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(locale.interfaceText(title))
@@ -303,6 +329,21 @@ struct HostView: View {
             .fixedSize(horizontal: false, vertical: true).padding(.leading, 26).padding(.bottom, 8)
     }
 
+    private func infoButton(_ title: String, _ detail: String, _ open: Binding<Bool>) -> some View {
+        Button { open.wrappedValue.toggle() } label: {
+            Image(systemName: "info.circle").foregroundStyle(.secondary).frame(width: 22,height: 24)
+        }.buttonStyle(.plain).help(title).accessibilityLabel(title)
+        .popover(isPresented: open) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(locale.interfaceText(title)).font(.headline)
+                Text(detail).fixedSize(horizontal: false, vertical: true)
+            }.font(.callout).padding(16).frame(width: 280)
+        }
+    }
+    private func lidTime(_ minutes: Int) -> String {
+        minutes >= 60 ? "\(minutes / 60) 小时" : "\(minutes) 分钟"
+    }
+
     @ViewBuilder private var generalSettings: some View {
         settingsGroup("启动与运行") {
             settingsRow("登录 Mac 时自动启动", icon: "power") {
@@ -319,35 +360,54 @@ struct HostView: View {
             }
             Divider()
             settingsRow("空闲时保持唤醒", icon: "sun.max") {
+                infoButton("保持唤醒", locale.interfaceText(wake.note) + " 此项仅控制空闲睡眠。合盖远控请另行开启合盖不息屏。", $wakeHelp)
                 Picker("", selection: $wake.mode) {
                     ForEach(WakeMode.allCases) { Text(locale.interfaceText($0.label)).tag($0) }
                 }.frame(width: 144, alignment: .trailing)
             }
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(locale.interfaceText(wake.note)).fixedSize(horizontal: false, vertical: true)
-                if let lid = wake.lidStatus {
-                    Spacer(minLength: 0)
-                    Button { lidHelp.toggle() } label: {
-                        Label(locale.interfaceText("合盖时") + " · " + locale.interfaceText(lid), systemImage: "info.circle")
-                            .multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
-                    }.buttonStyle(.plain).popover(isPresented: $lidHelp) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(locale.interfaceText("合盖使用")).font(.headline)
-                            Text(locale.interfaceText("上方三档管理空闲息屏。合盖后能否继续连接，还要看这台 Mac 的系统电源策略。"))
-                            Text(locale.interfaceText("使用系统的合盖显示模式，可接上电源、外接显示器和键盘鼠标，再合盖。"))
-                            Link(locale.interfaceText("Apple 的连接说明"), destination: URL(string: "https://support.apple.com/zh-cn/102501")!)
-                        }.font(.callout).padding(18).frame(width: 280)
+            if let lid = wake.lidStatus {
+                Divider()
+                settingsRow("合盖不息屏", icon: "laptopcomputer") {
+                    if wake.lidSession {
+                        Text(lidTime(wake.sessionMinutes)).foregroundStyle(.secondary)
+                    } else if wake.canStartLidSession {
+                        Picker("持续时间", selection: $lidMinutes) {
+                            ForEach(wake.onAC ? [30,60,120,240,480] : [10,15,30], id: \.self) { n in
+                                Text(lidTime(n)).tag(n)
+                            }
+                        }.frame(width: 96).onChange(of: wake.onAC) { _ in lidMinutes = 30 }
                     }
+                    infoButton("合盖不息屏", "合盖后让 Mac 继续运行，内屏仍会关闭。接电最长 8 小时，电池最长 30 分钟。请保持通风，勿放入包内。\n" + (wake.lidMessage.isEmpty ? lid : wake.lidMessage), $lidHelp)
+                    if wake.lidSession || wake.canStartLidSession {
+                        Toggle("开启合盖不息屏", isOn: Binding(get: { wake.lidSession }, set: { enabled in
+                            if enabled { batteryLid = !wake.onAC; confirmLid = true }
+                            else { wake.stopLidSession() }
+                        })).toggleStyle(.switch)
+                    } else {
+                        Text("已由系统管理").foregroundStyle(.secondary)
+                    }
+                }.alert("开启合盖不息屏 · " + lidTime(lidMinutes) + "？", isPresented:$confirmLid) {
+                    Button("取消",role:.cancel) {}
+                    Button("继续授权") {
+                        #if SHARKODE_LID
+                        wake.remoteScreen = true
+                        #endif
+                        wake.startLidSession(battery:batteryLid, minutes:lidMinutes)
+                    }
+                } message: {
+                    Text((batteryLid ? "电量必须高于 30%，降至 30% 时结束。" : "拔电时结束。") + "将开启远控虚拟屏并临时禁用睡眠。供电切换、温度过高、退出或到期时尝试恢复。异常断电后设置可能保留。仅限通风桌面，勿放入包内。")
                 }
-            }.font(.caption).foregroundStyle(.secondary).padding(.leading, 26).padding(.bottom, 8)
-        }
-        #if PILOT_HOST
-        settingsGroup("Sharkode Pilot") {
-            settingsRow("语音控制",icon:"sparkles") {
-                Button("打开 Pilot"){showingPilot=true}
+                #if SHARKODE_LID
+                settingsRow("合盖远控虚拟屏", icon:"display.2") {
+                    infoButton("合盖远控虚拟屏", wake.screenStatus.isEmpty ? "共享时，合盖后若无可用屏幕，自动创建 1080p 虚拟屏。开盖或停止共享后移除。" : wake.screenStatus, $screenHelp)
+                    Toggle("", isOn:$wake.remoteScreen).toggleStyle(.switch)
+                }
+                #endif
+                if !wake.lidMessage.isEmpty && !wake.lidMessage.hasPrefix("已开启") && wake.lidMessage != "合盖不息屏已结束" {
+                    settingsNote(wake.lidMessage)
+                }
             }
         }
-        #endif
         settingsGroup("个性化") {
             settingsRow("语言", icon: "globe") { InterfaceLanguagePicker().frame(width: 144, alignment: .trailing) }
             Divider()
@@ -356,6 +416,51 @@ struct HostView: View {
     }
 
     @ViewBuilder private var connectionSettings: some View {
+        settingsGroup("Sharkode Canvas") {
+            settingsRow("自动发现所有项目",icon:"bubble.left.and.bubble.right") {
+                Toggle("",isOn:Binding(get:{host.agentAuto},set:{host.updateAgentAccess("discover",enabled:$0)}))
+                  .toggleStyle(.switch).disabled(host.savedPairing?.device==nil)
+            }
+            settingsNote("允许已配对手机读取支持的本机会话、发起任务及审批。会启动已安装的 Codex 和受支持的 ACP 工具。更改范围会断开当前对话。")
+            if host.agentAuto {
+                settingsRow("共享 Antigravity 本地对话正文",icon:"text.bubble") {
+                    Toggle("",isOn:Binding(get:{host.agentGravity},set:{host.updateAgentAccess("gravity",enabled:$0)}))
+                      .toggleStyle(.switch).disabled(host.savedPairing?.device==nil)
+                }
+                settingsNote("允许已配对手机只读查看桌面端和 CLI 留存的最近对话。缺少正文时仍显示摘要。")
+            }
+            if host.agentAuto || !host.agentPaths("folders").isEmpty {
+                settingsRow("文件夹访问",icon:"folder") {
+                    Button("重新检查") { host.prepareCanvasAccess(recheck:true) }
+                    Button("系统设置") {
+                        if let url=URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"){NSWorkspace.shared.open(url)}
+                    }
+                }
+                if !host.canvasAccessIssues.isEmpty {
+                    settingsNote("请在系统设置的“文件与文件夹”中允许访问：" + host.canvasAccessIssues.joined(separator:"、"))
+                }
+            }
+            settingsRow("接入范围",icon:"folder.badge.plus") {
+                Menu("手动接入") {
+                    Button("添加项目文件夹…"){chooseAgentPath("folders")}
+                    Button("排除私人文件夹…"){chooseAgentPath("excluded")}
+                    Button("接入 ACP 可执行文件…"){chooseAgentPath("adapters")}
+                    Button("导入 JSONL 记录（只读）…"){chooseAgentPath("imports")}
+                    Divider()
+                    Button("关闭并清除接入",role:.destructive){host.updateAgentAccess("clear")}
+                }.disabled(host.savedPairing?.device==nil)
+            }
+            ForEach(["folders","excluded","adapters","imports"],id:\.self){ kind in
+                ForEach(host.agentPaths(kind),id:\.self){ path in
+                    HStack {
+                        Text(["folders":"项目","excluded":"排除","adapters":"ACP","imports":"只读"][kind] ?? "").font(.caption)
+                        Text(path).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).help(path)
+                        Spacer()
+                        Button("移除"){host.updateAgentAccess(kind,paths:host.agentPaths(kind).filter{$0 != path})}
+                    }
+                }
+            }
+        }
         settingsGroup("隐私屏") {
             settingsRow("允许手机开启隐私屏", icon: "eye.slash") {
                 Toggle("", isOn: Binding(get: { host.privacyAllowed }, set: { host.allowPrivacy($0) }))
@@ -376,17 +481,24 @@ struct HostView: View {
                 Toggle("",isOn:Binding(get:{host.temporaryMapping},set:{host.allowTemporaryMapping($0)}))
                     .toggleStyle(.switch).disabled(host.account == nil || !host.online)
             }
-            settingsNote(locale.interfaceText("重试直连时可向路由器申请一个临时 UDP 端口，停止共享时释放。请在不信任的网络上关闭此选项。"))
+            if host.temporaryMapping {
+                settingsRow("首次直连也尝试映射",icon:"bolt") {
+                    Toggle("",isOn:Binding(get:{host.initialMapping},set:{host.allowInitialMapping($0)})).toggleStyle(.switch)
+                }
+            }
+            settingsNote(locale.interfaceText("尝试直连时可向路由器申请一个临时 UDP 端口，停止共享时释放。请在不信任的网络上关闭此选项。"))
+            Divider()
+            #endif
+            #if PILOT_HOST
+            pilotRow
             Divider()
             #endif
             Button { configuringSky = true } label: {
                 HStack(spacing: 8) {
-                    SettingsIcon(name: "sparkles", tint: .indigo)
+                    SettingsIcon(name: "sparkles", tint: .blue)
                     Text(locale.interfaceText("Skydive 实时传音"))
                     Spacer(minLength: 0)
-                    Text(locale.interfaceText(skyConsent.remembered != nil ? "已记住手机" : (host.microphoneAllowed ? "已允许传音" : "快速配置")))
-                        .foregroundStyle(.secondary)
-                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                    SetupLink(status: locale.interfaceText(skyConsent.remembered != nil ? "已记住手机" : (host.microphoneAllowed ? "已允许传音" : "快速配置")))
                 }.frame(minHeight: 35).contentShape(Rectangle())
             }.buttonStyle(.plain).sheet(isPresented: $configuringSky) { SkySetup(host: host) }
             Divider()
@@ -404,6 +516,52 @@ struct HostView: View {
             }.padding(.vertical, 6).frame(minHeight: 34)
         }
     }
+
+    #if PILOT_HOST
+    private var pilotState: PilotSetupState {
+        PilotSetupState(modelName: pilotModel, screen: screen, input: input, host: host, consent: skyConsent)
+    }
+
+    private var pilotStatus: String {
+        if !pilot.allowed { return "已关闭" }
+        if pilot.owner != nil { return pilot.phase.isEmpty ? "使用中" : pilot.phase }
+        return pilotState.ready ? "已就绪" : "待完成 \(pilotState.remaining) 项"
+    }
+
+    private var pilotRow: some View {
+        HStack(spacing: 8) {
+            Button { configuringPilot = true } label: {
+                HStack(spacing: 8) {
+                    SettingsIcon(name: "PilotMark", tint: .purple)
+                    Text("Sharkode Pilot")
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            infoButton("Sharkode Pilot", "用手机直连这台 Mac 的主屏幕，点语音控制选择 Sharkode Pilot。普通模式按住说话，实时交互模式开启免提。全屏时从「…」进入语音控制。\n\n普通模式使用云端听写，实时模式直接向所配置的实时服务发送语音和目标窗口画面，可能产生费用。Pilot 会直接操作这台 Mac。再次点语音控制可退出。", $pilotHelp)
+            Button { configuringPilot = true } label: {
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    SetupLink(status: pilotStatus)
+                }.frame(minHeight: 35).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel("配置 Sharkode Pilot").accessibilityValue(pilotStatus)
+        }
+        .onAppear { pilotModel = PilotSetup.savedModel() }
+        .sheet(isPresented: $configuringPilot, onDismiss: {
+            if bindAfterPilot {
+                bindAfterPilot = false
+                navigate(.home)
+                verifiedCode = nil
+                checkCodeError = ""
+                showingCode = true
+            }
+        }) {
+            PilotSetup(host: host, screen: $screen, input: $input, model: $pilotModel, refresh: refreshAccess,
+                       screenGrant: grantScreen, inputGrant: grantInput, bind: {
+                bindAfterPilot = true
+                configuringPilot = false
+            })
+        }
+    }
+    #endif
 
     @ViewBuilder private var accountSettings: some View {
         settingsGroup("当前账号") {
@@ -509,14 +667,12 @@ struct HostView: View {
         }.buttonStyle(.plain).disabled(allowed).help(status).accessibilityValue(status)
     }
     private func grantScreen() {
-        if !CGRequestScreenCaptureAccess() { settings("Privacy_ScreenCapture") }
-        screen = CGPreflightScreenCaptureAccess()
+        HostPermission.screen.request()
+        screen = HostPermission.screen.granted
     }
     private func grantInput() {
-        if !AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt":true] as CFDictionary) { settings("Privacy_Accessibility") }
-    }
-    private func settings(_ pane: String) {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?" + pane) { NSWorkspace.shared.open(url) }
+        HostPermission.accessibility.request()
+        input = HostPermission.accessibility.granted
     }
 }
 
@@ -597,8 +753,8 @@ private struct SettingsIcon: View {
 
     var body: some View {
         Group {
-            if name == "PulseMark" {
-                Image("PulseMark").renderingMode(.template).resizable().scaledToFit()
+            if name == "PulseMark" || name == "PilotMark" {
+                Image(name).renderingMode(.template).resizable().scaledToFit()
             } else {
                 Image(systemName: name).font(.system(size: 14, weight: .medium))
             }
@@ -928,20 +1084,251 @@ import LocalAuthentication
         remembered=nil
         UserDefaults.standard.removeObject(forKey:key)
         SkyReceiver.current?.stop()
+        #if PILOT_HOST
+        RemotePilot.shared.close()
+        #endif
     }
     static func label(_ id:Data)->String { id.prefix(4).map{String(format:"%02X",$0)}.joined() }
 }
 
+private struct SetupLink: View {
+    let status: String
+    var body: some View {
+        HStack(spacing: 8) {
+            Text(status).lineLimit(1)
+            Image(systemName: "chevron.right").font(.caption)
+        }.foregroundStyle(.secondary)
+    }
+}
+
+private func setupMark(_ done: Bool) -> some View {
+    Image(systemName: done ? "checkmark.circle.fill" : "circle.dashed")
+        .foregroundStyle(done ? Color.green : Color.secondary).frame(width: 16)
+        .accessibilityLabel(done ? "已完成" : "待完成")
+}
+
+private func setupRow(_ title: String, _ done: Bool, _ action: String,
+                      alwaysShow: Bool = false, enabled: Bool = true,
+                      _ perform: @escaping () -> Void) -> some View {
+    HStack(spacing: 10) {
+        setupMark(done)
+        Text(title).lineLimit(1).truncationMode(.middle)
+        Spacer()
+        if !done || alwaysShow { Button(action, action: perform).controlSize(.small).disabled(!enabled) }
+    }.frame(minHeight: 24)
+}
+
+private struct PhoneAudioConsent: View {
+    @ObservedObject var host: Host
+    @Binding var pending: Bool
+    var completed: Bool? = nil
+    @ObservedObject private var consent = SkyConsent.shared
+    @State private var note = ""
+    var body: some View {
+        VStack(alignment:.leading,spacing:9){
+            HStack(spacing: 10) {
+                if let completed { setupMark(completed) }
+                if consent.remembered != nil {
+                    Text("仅允许已记住的手机传音")
+                } else {
+                    Text("允许已配对手机传音")
+                    Spacer()
+                    Toggle("允许已配对手机传音", isOn: Binding(get: { host.microphoneAllowed }, set: { host.allowMicrophone($0) }))
+                        .labelsHidden().toggleStyle(.switch)
+                        .disabled(host.account == nil || !host.online || pending)
+                }
+            }
+            if let id=consent.remembered {
+                HStack {
+                    Text("仅允许 · "+SkyConsent.label(id)).monospacedDigit()
+                    Spacer()
+                    Button("撤销"){host.allowMicrophone(false);consent.revoke()}.disabled(pending)
+                }
+            } else if let id=consent.phone {
+                HStack {
+                    Text("手机 · "+SkyConsent.label(id)).font(.system(.body,design:.monospaced))
+                    Spacer()
+                    Button("仅允许这台手机"){
+                        pending=true;note=""
+                        Task {
+                            defer {pending=false}
+                            do {
+                                try await consent.remember(id)
+                                host.allowMicrophone(false)
+                            } catch {note=(error as? LinkError)?.message ?? "未保存授权，请重新验证。"}
+                        }
+                    }.disabled(pending || host.account==nil || !host.online)
+                }
+            } else {
+                Text("在手机上直连这台 Mac 的桌面，即可记住这台手机。").font(.caption)
+            }
+            if consent.phone != nil && consent.remembered == nil {
+                Text("请核对手机提示里的识别码。仅允许这台手机后，其他手机将无法传音。").font(.caption).foregroundStyle(.secondary)
+            }
+            if !note.isEmpty {Text(note).foregroundStyle(.orange)}
+        }.frame(maxWidth:.infinity,alignment:.leading).hostPanel()
+    }
+}
+
+#if PILOT_HOST
+@MainActor private extension PilotSetupState {
+    init(modelName: String, screen: Bool, input: Bool, host: Host, consent: SkyConsent) {
+        self.init(model: !modelName.isEmpty, screen: screen, input: input, paired: host.account != nil,
+                  connected: host.online, audio: Self.audioAuthorized(all: host.microphoneAllowed,
+                    remembered: consent.remembered, current: consent.phone))
+    }
+}
+
+private struct PilotSetup: View {
+    @ObservedObject var host: Host
+    @Binding var screen: Bool
+    @Binding var input: Bool
+    @Binding var model: String
+    let refresh: () -> Void
+    let screenGrant: () -> Void
+    let inputGrant: () -> Void
+    let bind: () -> Void
+    @AppStorage(PilotJournal.key) private var recording = false
+    @ObservedObject private var remote = RemotePilot.shared
+    @ObservedObject private var consent = SkyConsent.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var editing = false
+    @State private var pending = false
+    @StateObject private var editor = Workspace()
+    @AppStorage(BailianProfile.mode) private var realtime=false
+    @State private var realtimeEditor=false
+
+    static func savedModel() -> String {
+        if UserDefaults.standard.bool(forKey:BailianProfile.mode) {
+            return BailianProfile.saved()?.model ?? ""
+        }
+        guard let profile = SecureStore.read(PilotProfile.self, PilotStore.model) else { return "" }
+        let workspace = Workspace()
+        do { try profile.apply(to: workspace); return workspace.model } catch { return "" }
+    }
+
+    // Read live bindings inside the sheet, even when the parent displays only "已关闭".
+    private var state: PilotSetupState {
+        PilotSetupState(modelName: model, screen: screen, input: input, host: host, consent: consent)
+    }
+
+    private var summary: String {
+        if !remote.allowed { return state.ready ? "手机唤醒已关闭" : "手机唤醒已关闭 · 待完成 \(state.remaining) 项" }
+        if remote.owner != nil { return "按 " + remote.shortcut + " 停止当前任务" }
+        return state.ready ? "已就绪，手机直连后即可使用" : "还有 \(state.remaining) 项待完成"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image("PilotMark").resizable().scaledToFit().frame(width:30,height:30).foregroundStyle(.purple)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Sharkode Pilot").font(.title2.bold())
+                    Text(summary).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    refresh()
+                    model = Self.savedModel()
+                } label: { Image(systemName: "arrow.clockwise") }.help("重新检测")
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("允许手机唤醒 Pilot")
+                    Spacer()
+                    Toggle("允许手机唤醒 Pilot", isOn: Binding(get: { remote.allowed }, set: { remote.allow($0) }))
+                        .labelsHidden().toggleStyle(.switch)
+                }
+                Divider().padding(.vertical, 3)
+                Picker("模型模式",selection:Binding(get:{realtime},set:{value in
+                    if value && BailianProfile.saved()==nil {realtimeEditor=true;return}
+                    realtime=value
+                    model=Self.savedModel()
+                })){
+                    Text("普通视觉").tag(false)
+                    Text("实时交互").tag(true)
+                }.pickerStyle(.segmented).disabled(remote.owner != nil)
+                if realtime {
+                    LiveTraceOptions()
+                    Text("手机确认免提后持续传音和目标窗口画面，直接说话即可操作。退出即停。")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                } else {
+                Toggle("说话时提前启动应用", isOn: Binding(get: { remote.prelaunch }, set: { remote.setPrelaunch($0) }))
+                    .toggleStyle(.switch).disabled(!remote.allowed)
+                Text("听清打开指令后，可在后台启动应用。取消语音不会关闭已启动的应用。")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false, vertical:true)
+                }
+                setupRow(state.model ? "模型 · " + model : "配置模型", state.model, state.model ? "更改模型" : "去配置",
+                         alwaysShow: true, enabled: remote.owner == nil) {
+                    if realtime {realtimeEditor=true;return}
+                    if let profile = SecureStore.read(PilotProfile.self, PilotStore.model) { try? profile.apply(to: editor) }
+                    editing = true
+                }
+                setupRow("屏幕录制", state.screen, "去授权", screenGrant)
+                setupRow("辅助功能", state.input, "去授权", inputGrant)
+                setupRow("绑定手机", state.paired, "去绑定", enabled: state.screen && state.input, bind)
+                setupRow("允许远程连接", state.connected, "开启",
+                         enabled: state.paired && state.screen && state.input) { host.allow(true) }
+                if PilotJournal.available {
+                    Divider()
+                    Toggle("本机任务回放", isOn: $recording).toggleStyle(.switch)
+                    Text("仅开发版。保存脱敏指令、动作和画面预览，自动遮挡可能遗漏。最近 12 次，最长 24 小时。敏感操作前请关闭。")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Button("打开记录文件夹") { PilotJournal.maintain(show: true) }
+                        Spacer()
+                        Button("清空记录", role: .destructive) { PilotJournal.maintain(clear: true) }
+                    }
+                }
+                if PilotClickProbe.available {
+                    Divider()
+                    PilotProbeSwitch().toggleStyle(.switch)
+                    PilotProbeOptions()
+                    Text("仅拦截点击落点，其他操作仍会执行。预览 20 秒后关闭。")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if state.model && remote.owner == nil { PilotTrialButton() }
+                }
+            }.hostPanel()
+            PhoneAudioConsent(host: host, pending: $pending, completed: state.audio)
+            if consent.remembered != nil && !state.audio {
+                Text("当前连接的手机与已记住的手机不一致。请换回已记住的手机，或撤销后重新授权。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            HStack {
+                if remote.owner != nil { Button("停止 Pilot") { remote.close() }.tint(.red) }
+                Spacer()
+                Button("完成") { dismiss() }.keyboardShortcut(.defaultAction).disabled(pending)
+            }
+        }.padding(22).frame(width: 435)
+        .interactiveDismissDisabled(pending)
+        .onAppear { model = Self.savedModel() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refresh() }
+        .sheet(isPresented:$realtimeEditor,onDismiss:{model=Self.savedModel()}) {
+            BailianSettings {
+                remote.close()
+                realtime=BailianProfile.saved() != nil
+            }
+        }
+        .sheet(isPresented: $editing, onDismiss: { editor.key = "" }) {
+            PilotModelEditor(lab: editor) { profile in
+                remote.close()
+                model = profile?.model ?? ""
+                if profile == nil { editor.address = ""; editor.model = ""; editor.key = "" }
+            }
+        }
+    }
+}
+#endif
+
 private struct SkySetup:View {
     @ObservedObject var host:Host
-    @ObservedObject var consent=SkyConsent.shared
     @Environment(\.dismiss) private var dismiss
     @State private var installed=false
     @State private var chat=false
     @State private var access=false
+    @State private var note=""
     @State private var audio = SkyOutput.status()
     @State private var pending=false
-    @State private var note=""
     private func refresh(){
         let space=NSWorkspace.shared
         chat=["com.openai.chat","com.openai.codex"].contains {space.urlForApplication(withBundleIdentifier:$0) != nil}
@@ -973,19 +1360,10 @@ private struct SkySetup:View {
         case .ready, .pendingRestart: break
         }
     }
-    private func row(_ title:String,_ ok:Bool,_ action:String,_ perform:@escaping ()->Void)->some View {
-        HStack(spacing:10) {
-            Image(systemName:ok ? "checkmark.circle.fill":"circle.dashed")
-                .foregroundStyle(ok ? Color.green:Color.secondary)
-            Text(title)
-            Spacer()
-            if !ok {Button(action,action:perform).controlSize(.small)}
-        }.frame(minHeight:24)
-    }
     var body:some View {
         VStack(alignment:.leading,spacing:14) {
             HStack(spacing:12){
-                Image(systemName:"sparkles").font(.system(size:26)).foregroundStyle(.indigo)
+                Image(systemName:"sparkles").font(.system(size:26)).foregroundStyle(.blue)
                 VStack(alignment:.leading,spacing:3){
                     Text("Skydive").font(.title2.bold())
                     Text("让你千里外的声音拥有一双手。").foregroundStyle(.secondary)
@@ -994,13 +1372,13 @@ private struct SkySetup:View {
                 Button { refresh() } label:{ Image(systemName:"arrow.clockwise") }.help("重新检测")
             }
             VStack(alignment:.leading,spacing:6){
-                row("ChatGPT for Mac",chat,"下载") {
+                setupRow("ChatGPT for Mac",chat,"下载") {
                     NSWorkspace.shared.open(URL(string:"https://chatgpt.com/download/")!)
                 }
-                row(installed ? "Skydive 已安装":"Skydive 尚未就绪",installed,"设置指南"){
+                setupRow(installed ? "Skydive 已安装":"Skydive 尚未就绪",installed,"设置指南"){
                     NSWorkspace.shared.open(URL(string:"https://help.openai.com/en/articles/20001745-using-skydive-on-your-mac")!)
                 }
-                row(audio.title, audio.check == .ready, audioAction) { handleAudioAction() }
+                setupRow(audio.title, audio.check == .ready, audioAction) { handleAudioAction() }
                 if let hint = audio.check.hint {
                     Text(hint).font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true).padding(.leading, 24)
@@ -1009,50 +1387,15 @@ private struct SkySetup:View {
                     Text(verbatim: "brew install --cask blackhole-2ch")
                         .font(.system(.caption, design: .monospaced)).textSelection(.enabled).padding(.leading, 24)
                 }
-                row("Sharkode 屏幕录制与辅助功能",access,"前往设置"){
-                    let pane=CGPreflightScreenCaptureAccess() ? "Privacy_Accessibility":"Privacy_ScreenCapture"
-                    NSWorkspace.shared.open(URL(string:"x-apple.systempreferences:com.apple.preference.security?"+pane)!)
+                setupRow("Sharkode 屏幕录制与辅助功能",access,"前往设置"){
+                    let permission: HostPermission = HostPermission.screen.granted ? .accessibility : .screen
+                    permission.openSettings()
                 }
             }.hostPanel()
             Text("首次使用，请在 ChatGPT 中打开 Skydive，按提示允许屏幕录制、控制和麦克风，并选中语音模式。需要有使用资格的账号。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-            VStack(alignment:.leading,spacing:9){
-                HStack {
-                    Text("允许已配对手机传音")
-                    Spacer()
-                    Toggle("允许已配对手机传音", isOn: Binding(get: { host.microphoneAllowed }, set: { host.allowMicrophone($0) }))
-                        .labelsHidden().toggleStyle(.switch)
-                        .disabled(host.account == nil || !host.online || pending || consent.remembered != nil)
-                }
-                if let id=consent.remembered {
-                    HStack {
-                        Text("仅允许 · "+SkyConsent.label(id)).monospacedDigit()
-                        Spacer()
-                        Button("撤销"){host.allowMicrophone(false);consent.revoke()}.disabled(pending)
-                    }
-                } else if let id=consent.phone {
-                    HStack {
-                        Text("手机 · "+SkyConsent.label(id)).font(.system(.body,design:.monospaced))
-                        Spacer()
-                        Button("仅允许这台手机"){
-                            pending=true;note=""
-                            Task {
-                                defer {pending=false}
-                                do {
-                                    try await consent.remember(id)
-                                    host.allowMicrophone(false)
-                                } catch {note=(error as? LinkError)?.message ?? "未保存授权，请重新验证。"}
-                            }
-                        }.disabled(pending || host.account==nil || !host.online)
-                    }
-                } else {
-                    Text("在手机上直连这台 Mac 的桌面，即可记住这台手机。").font(.caption)
-                }
-                if consent.phone != nil && consent.remembered == nil {
-                    Text("请核对手机提示里的识别码。仅允许这台手机后，其他手机将无法传音。").font(.caption).foregroundStyle(.secondary)
-                }
-                if !note.isEmpty {Text(note).foregroundStyle(.orange)}
-            }.frame(maxWidth:.infinity,alignment:.leading).hostPanel()
+            PhoneAudioConsent(host: host, pending: $pending)
+            if !note.isEmpty { Text(note).foregroundStyle(.orange) }
             Text("按住时临时切换系统输入，其他使用该输入的应用也能听到。松开后恢复。").font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button("打开 Skydive"){
@@ -1120,20 +1463,48 @@ private struct SkySetup:View {
         output.stop();token.removeAll();owner=nil
         if Self.current === self { Self.current=nil }
     }
-    func run(_ peer:PeerLink,valid:()->Bool,watching:()->Bool) async {
+    func run(_ peer:PeerLink,display:@escaping ()->String,valid:@escaping ()->Bool,watching:@escaping ()->Bool) async {
         let consent=SkyConsent.shared
         guard valid(), !Task.isCancelled else {return}
         consent.attach(channel)
-        defer {stop();consent.detach(channel)}
+        defer {
+            #if PILOT_HOST
+            RemotePilot.shared.close(channel)
+            #endif
+            stop();consent.detach(channel)
+        }
         do {
             while valid() && !Task.isCancelled {
                 let d=try await Task.detached {try peer.readMic(150)}.value
                 guard valid(), !Task.isCancelled else{return}
+                #if PILOT_HOST
+                RemotePilot.shared.poll(channel)
+                #endif
                 if !token.isEmpty && (!watching() || !authorized || owner?.isTerminated != false || Date().timeIntervalSince(received)>0.65 || !SkyOutput.selected) {stop()}
                 if d.count==33,d.first==13 {
                     consent.identify(channel,Data(SHA256.hash(data:d.dropFirst())))
                     continue
                 }
+                #if PILOT_HOST
+                let pilot = RemotePilot.shared
+                if let kind = d.first, kind >= 20 || (kind == 3 && pilot.owner == channel) {
+                    if let reply = pilot.handle(d, channel:channel, display:display(),
+                        credential:SpeechGateway.deviceToken(Host.storedAccount()),
+                        permission:{ [weak self] in
+                            self?.authorized == true && valid() && watching() && SkyReceiver.current == nil
+                        }) {
+                        if reply.first==42,pilot.owner==channel {
+                            pilot.notifyLive={packet in try? peer.sendMic(packet)}
+                        }
+                        try? peer.sendMic(reply)
+                    }
+                    continue
+                }
+                if pilot.owner != nil, d.count == 17, d.first == 1 || d.first == 10 {
+                    try? peer.sendMic(Data([4]) + d.dropFirst())
+                    continue
+                }
+                #endif
                 guard d.count==17 || d.count==657 else{continue}
                 let id=Data(d[1..<17])
                 if d.first==12 && d.count==17 {

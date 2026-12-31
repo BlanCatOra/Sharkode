@@ -84,6 +84,7 @@ private final class SpeechFeed: @unchecked Sendable {
   private var tap = false
   private var token = UUID()
   var onClipStarted: (() -> Void)?
+  var onCommitted: ((String) -> Void)?
   var onWords: ((String, Bool) -> Void)?
   var onError: ((String) -> Void)?
   var onLevel: ((Double) -> Void)?
@@ -126,6 +127,10 @@ private final class SpeechFeed: @unchecked Sendable {
           },
           phase: { [weak self] phase in
             if let self, self.token == id, self.listening { self.onPhase?(phase) }
+          },
+          committed: { [weak self] text in
+            guard let self, self.token == id, self.listening else { return }
+            self.onCommitted?(text)
           },
           words: { [weak self] text, final in
             guard let self, self.token == id, self.listening else { return }

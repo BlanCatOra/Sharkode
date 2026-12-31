@@ -261,3 +261,21 @@ func TestNetworkChangeChecks(t *testing.T) {
 		})
 	}
 }
+
+func TestNetworkChangeReopensSpentProbe(t *testing.T) {
+	p := newPathPlanner()
+	now := time.Now()
+	paths := []ice.CandidatePath{samplePath(1, 3, 20), {ID: 2}}
+	p.paths[2] = &pathSample{attempts: 3}
+	p.plan(now, 1, paths)
+	change := now.Add(time.Second)
+	p.change.Store(&change)
+	_, checks := p.plan(change, 1, paths)
+	if len(checks) != 1 || checks[0] != 2 {
+		t.Fatal(checks)
+	}
+	_, checks = p.plan(change.Add(2*time.Second), 1, paths)
+	if len(checks) != 0 {
+		t.Fatal("unbounded probes", checks)
+	}
+}

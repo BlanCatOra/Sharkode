@@ -15,8 +15,9 @@ import java.util.concurrent.atomic.AtomicReference;
 import android.util.Base64;
 
 public class Main extends Activity {
+    final DesktopSpeaker speaker=new DesktopSpeaker(this);
     final Fullscreen fullscreen=new Fullscreen(this);
-    boolean pointerPad,restoreFullscreen;
+    boolean pointerPad,rightDrag,restoreFullscreen;
     boolean alertsAvailable;
     Runnable refreshAlertCheck;
     private final ReleaseReminder releases=new ReleaseReminder(this);
@@ -30,7 +31,7 @@ public class Main extends Activity {
     final StreamMeter meter=new StreamMeter();
     final DirectPreview direct=new DirectPreview(meter);
     final AvcViewer avc=new AvcViewer(meter);
-    final WindowWave wave=new WindowWave(this); RemoteStage stage; TextView selectedWindow,selectedComputer; boolean scrollToBottom; LinearLayout root, lower; RemoteViewport display; ImageView still;SurfaceView screenLayer;
+    final WindowWave wave=new WindowWave(this); RemoteStage stage; TextView selectedWindow,selectedComputer; LinearLayout root, lower; RemoteViewport display; ImageView still;SurfaceView screenLayer;
     volatile Surface surface; OceanPane ocean;TextView message;
     String lastWindowName="";String target="desktop",computer="连接电脑",email=""; volatile String instance="",frame=""; volatile int generation,w=640,h=480;
     boolean commandCapable,fluidScroll,inputEnabled,paired, keyboard, windowsHost, windowsKeys; volatile boolean paused=true; JSONArray windows=new JSONArray();
@@ -94,14 +95,31 @@ public class Main extends Activity {
         }
         if(!route.settle())return;
         if(retainedEpoch!=generation||!direct.canHandover(host)){start();return;}
-        long changed=networkChangedAt;
+        long changed=networkChangedAt, revision=routeRevision;
         int epoch=generation;
         HostClient destination=host;
         video.execute(()->{
-            if(epoch==generation&&!paused&&host==destination)direct.pathChanged(this,destination,changed);
+            if(revision==routeRevision&&epoch==generation&&!paused&&host==destination)direct.pathChanged(this,destination,changed);
         });
     };
     private final android.net.ConnectivityManager.NetworkCallback routeChange=new android.net.ConnectivityManager.NetworkCallback(){
+        @Override public void onLinkPropertiesChanged(android.net.Network n,android.net.LinkProperties properties){
+            java.util.TreeSet<String> keys=new java.util.TreeSet<>();
+            for(android.net.LinkAddress link:properties.getLinkAddresses()){
+                java.net.InetAddress ip=link.getAddress();
+                if(ip.isLoopbackAddress()||ip.isLinkLocalAddress()||ip.isAnyLocalAddress())continue;
+                byte[] raw=ip.getAddress();
+                // Ignore rotating IPv6 privacy identifiers on the same /64.
+                keys.add(java.util.Arrays.toString(raw.length==16?java.util.Arrays.copyOf(raw,8):raw));
+            }
+            if(!keys.isEmpty()&&route.addresses(n,properties.getInterfaceName()+keys.toString())){
+                if(!paused&&watching()&&!direct.canHandover(host)&&!video.isShutdown()){
+                    route.settle();
+                    int epoch=generation;
+                    video.execute(()->{if(epoch==generation)direct.refreshDiscovery();});
+                }else routeChanged();
+            }
+        }
         @Override public void onLost(android.net.Network n){if(route.lost(n))routeChanged();}
         @Override public void onAvailable(android.net.Network n){if(route.available(n))routeChanged();}
     };
@@ -110,7 +128,7 @@ public class Main extends Activity {
         if(isDestroyed()||video.isShutdown())return;
         main.removeCallbacks(resumeRoute);
         retainedEpoch=-1;
-        if(paused){video.execute(direct::close);return;}
+        if(paused){route.settle();video.execute(direct::close);return;}
         if(watching()&&direct.canHandover(host)){
             retainedEpoch=generation;
             networkChangedAt=SystemClock.elapsedRealtime();
@@ -138,11 +156,46 @@ public class Main extends Activity {
     volatile OpeningTrace opening;
     private boolean resuming;
     private Runnable startOnSurface;
+    volatile RelayIdle relayIdle=new RelayIdle(SystemClock.elapsedRealtime());
+    private Runnable wakeRelay;
+    private AlertDialog idlePrompt;
+    @Override public void onUserInteraction(){
+        super.onUserInteraction();
+        if(paused||!watching())return;
+        if(relayIdle.touch(SystemClock.elapsedRealtime())){
+            HostClient destination=host;
+            String device=destination.deviceId();
+            CompletableFuture.runAsync(()->{
+                if(!device.equals(destination.deviceId()))return;
+                try{destination.post("routes/"+device+"/"+UUID.randomUUID()+"/interaction",new JSONObject());}
+                catch(Exception ignored){}
+            });
+        }
+        if(wakeRelay!=null){main.removeCallbacks(wakeRelay);wakeRelay.run();}
+    }
+    private void idleWait(int epoch,Runnable fetch,int delay){
+        if(epoch!=generation||paused)return;
+        if(!relayIdle.slow(SystemClock.elapsedRealtime())){fetch.run();return;}
+        if(delay<0){
+            releaseCommand();controls.clear();frame="";inputEnabled=false;
+            idlePrompt=new AlertDialog.Builder(this).setTitle("中转画面已暂停")
+                .setMessage("已连续 15 分钟没有操作。任务提醒设置保持不变。")
+                .setPositiveButton("恢复画面",(dialog,which)->{if(epoch==generation&&!paused)start();})
+                .setNegativeButton("返回主页",(dialog,which)->{if(epoch==generation)chooseWindow("");})
+                .setCancelable(false).show();
+            return;
+        }
+        wakeRelay=()->{wakeRelay=null;if(epoch==generation&&!paused)fetch.run();};
+        main.postDelayed(wakeRelay,delay);
+    }
     private void invalidatePreview(){
+        if(idlePrompt!=null){idlePrompt.dismiss();idlePrompt=null;}
+        if(wakeRelay!=null){main.removeCallbacks(wakeRelay);wakeRelay=null;}
+        relayIdle=new RelayIdle(SystemClock.elapsedRealtime());
         startOnSurface=null;
         OpeningTrace trace=opening;opening=null;meter.presentation=null;
         if(trace!=null){trace.card.dismiss();trace.finish();}
-        sky.stop();generation++;
+        sky.pause();generation++;
         currentPreview.cancel();
         controls.clear();pendingTextEpoch=-1;
     }
@@ -172,7 +225,7 @@ public class Main extends Activity {
             view.remove();
             BrandArrival.show(this);
         });
-        try{JSONObject saved=Session.read(this);if(saved!=null){host.restore(saved);devices.restore(saved);email=saved.getString("email");lastWindowName=saved.optString("windowName");windowsHost=saved.optBoolean("windowsHost");computer=saved.optString("computer");target=saved.optString("target","desktop");paired=!saved.optString("device").isEmpty();}}catch(Exception ignored){}layout();notificationRoute(getIntent());if(intro&&Build.VERSION.SDK_INT<31)BrandArrival.show(this);TailnetSettings.resume(this);}
+        try{JSONObject saved=Session.read(this);if(saved!=null){host.restore(saved);devices.restore(saved);email=saved.getString("email");lastWindowName=saved.optString("windowName");windowsHost=saved.optBoolean("windowsHost");computer=saved.optString("computer");target=saved.optString("target","desktop");paired=!saved.optString("device").isEmpty();}}catch(Exception ignored){}layout();notificationRoute(getIntent());if(intro&&Build.VERSION.SDK_INT<31)BrandArrival.show(this);}
     @Override public void onWindowFocusChanged(boolean focused){
         super.onWindowFocusChanged(focused);
         if(!focused)sky.stop();
@@ -187,7 +240,18 @@ public class Main extends Activity {
     private void dismissConnectionSheet(){
         if(connectionSheet!=null){connectionSheet.dismiss();connectionSheet=null;}
     }
-    void layout(){sky.reset();fullscreen.exit();dismissConnectionSheet();releaseCommand();invalidatePreview();
+    LinearLayout coreHeader;
+    CanvasDialog canvas;
+    String canvasTarget="";
+    boolean canvasArrival;
+    void openCanvas(){
+        if(!paired||canvas!=null)return;
+        pauseRemote();
+        getPreferences(0).edit().putBoolean("canvas",true).apply();
+        canvas=new CanvasDialog(this,canvasTarget,canvasArrival);canvasArrival=false;canvasTarget="";
+        canvas.show();
+    }
+    void layout(){if(canvas!=null){canvas.dismiss();canvas=null;}speaker.stop();sky.reset();fullscreen.exit();dismissConnectionSheet();releaseCommand();invalidatePreview();
         Window window=getWindow();
         if(Build.VERSION.SDK_INT>=30)window.setDecorFitsSystemWindows(false);
         window.setNavigationBarDividerColor(Color.TRANSPARENT);window.setStatusBarColor(Color.TRANSPARENT);window.setNavigationBarColor(Color.TRANSPARENT);
@@ -218,7 +282,7 @@ public class Main extends Activity {
             return i;
         });
         setContentView(root);root.requestApplyInsets();
-        LinearLayout bar=row(root);bar.setMinimumHeight(dp(44));int headerInset=dp(email.isEmpty()?12:8);bar.setPadding(headerInset,0,dp(4),0);brand(bar,"brand_fin",29,29);bar.addView(new View(this),dp(6),1);brand(bar,"wordmark.png",email.isEmpty()?106:Math.min(106,Math.max(65,getResources().getConfiguration().screenWidthDp-247)),25);fill(bar);
+        LinearLayout bar=row(root);coreHeader=bar;bar.setMinimumHeight(dp(44));int headerInset=dp(email.isEmpty()?12:8);bar.setPadding(headerInset,0,dp(4),0);brand(bar,"brand_fin",29,29);bar.addView(new View(this),dp(6),1);brand(bar,"wordmark.png",email.isEmpty()?106:Math.min(106,Math.max(65,getResources().getConfiguration().screenWidthDp-247)),25);fill(bar);
         if(!email.isEmpty()){if(watching())iconButton(bar,"keys","切换虚拟键盘和触摸板",()->{sky.stop();voiceDock.cancelRecording();stage.switchMode();});iconButton(bar,"history","发送记录",()->SentHistory.show(this));iconButton(bar,"scan","扫描配对二维码",this::scanPair);iconButton(bar,"gear","设置",this::settings);}
         if(!email.isEmpty())root.post(this::requestAlertsOnce);
         message=text("",14);message.setVisibility(View.GONE);message.setTextColor(-1);message.setBackground(rounded(0xec171718,19));
@@ -268,13 +332,50 @@ public class Main extends Activity {
             }
         });
         ocean=new OceanPane(this);ocean.prioritizeVideo(watching()&&"responsive".equals(getPreferences(0).getString("remoteVideoQuality","auto")));ocean.setVisibility(getPreferences(0).getBoolean("swimming",true)?View.VISIBLE:View.INVISIBLE);
-        lower=column();stage=new RemoteStage(this,display,ocean,lower);root.addView(stage,new LinearLayout.LayoutParams(-1,0,1));dock();if(Build.VERSION.SDK_INT>=30)stage.followKeyboard(root);if(paired)start();
+        lower=column();stage=new RemoteStage(this,display,ocean,lower);root.addView(stage,new LinearLayout.LayoutParams(-1,0,1));dock();if(Build.VERSION.SDK_INT>=30)stage.followKeyboard(root);
+        if(paired){
+            for(int i=0;i<3;i++){View mark=bar.getChildAt(i);mark.setOnClickListener(v->{canvasArrival=true;openCanvas();});mark.setContentDescription("切换到 Canvas");}
+            if(getPreferences(0).getBoolean("canvas",false))openCanvas();else{
+                if(!getPreferences(0).getBoolean("canvasTip",false)){
+                    getPreferences(0).edit().putBoolean("canvasTip",true).apply();
+                    Toast.makeText(this,"轻点左上角标志切换 Canvas 系统",Toast.LENGTH_LONG).show();
+                }
+                start();
+            }
+        }
     }
     void settings(){
         StationSheet sheet=new StationSheet(this,"设置");sheet.navigationPage("设置");
         LinearLayout profile=sheet.group();
         settingsIcon(sheet.action(profile,"Pro 会员",0xff161616,()->MembershipCard.open(this)),"card");
         FriendPage.install(this,sheet,profile);
+        LinearLayout categories=sheet.group();
+        settingsIcon(sheet.action(categories,"用户偏好",0xff171719,this::userPreferences),"gear");
+        settingsIcon(sheet.action(categories,"连接与画质",0xff171719,this::connectionPreferences),"network");
+        settingsIcon(sheet.action(categories,"通知与语音",0xff171719,this::noticePreferences),"voice_wave");
+        LinearLayout legal=sheet.group();
+        settingsIcon(sheet.action(legal,"隐私政策",0xff171719,()->visit("privacy")),"privacy");
+        settingsIcon(sheet.action(legal,"支持与联系",0xff171719,()->visit("support")),"support");
+        String versionName="";
+        try{versionName=getPackageManager().getPackageInfo(getPackageName(),0).versionName;}catch(android.content.pm.PackageManager.NameNotFoundException ignored){}
+        LinearLayout about=sheet.group();TextView version=text("当前版本     "+versionName,16);version.setPadding(dp(16),dp(14),dp(16),dp(14));version.setGravity(Gravity.START);about.addView(version);
+        sheet.action(about,"检查更新",0xff1476d9,releases::manualCheck);
+        sheet.action(about,"提交反馈",0xff1476d9,feedback::open);
+        LinearLayout accounts=sheet.group();TextView account=text(email,16);account.setPadding(dp(16),0,dp(16),0);account.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);accounts.addView(account,-1,dp(48));settingsIcon(account,"new_account");
+        sheet.action(accounts,"退出登录",0xffb63c34,()->StationSheet.confirm(this,"退出当前账号？",null,"退出登录",true,()->{
+            sheet.dismiss();stopService(new Intent(this,TaskAlerts.class));getSystemService(NotificationManager.class).cancelAll();
+            getSharedPreferences("sharkode",0).edit().clear().commit();recreate();
+        },null));
+        TextView filing=text("Community",11);filing.setTextColor(0xff777772);filing.setPadding(0,dp(18),0,dp(12));sheet.body.addView(filing);
+        sheet.show();
+    }
+    void refreshDirectAddress(){
+        video.execute(direct::close);
+        if(watching())start();
+    }
+    private void connectionPreferences(){
+        StationSheet sheet=new StationSheet(this,"连接与画质");
+        sheet.navigationPage("连接与画质");
         LinearLayout content=sheet.group();
         TextView connection=sheet.action(content,"连接方式    "+ConnectionPreference.selected(this).title,0xff171719,()->{});
         settingsIcon(connection,"network");
@@ -282,6 +383,8 @@ public class Main extends Activity {
         TextView tailnet=sheet.action(content,"内置 Tailscale    "+TailnetSettings.summary(this),0xff171719,()->{});
         settingsIcon(tailnet,"tailnet");
         tailnet.setOnClickListener(v->TailnetSettings.show(this,tailnet));
+        settingsIcon(sheet.action(content,"高级直连设置",0xff171719,()->DirectAddressSettings.show(this)),"network");
+        settingsIcon(sheet.action(content,"私有中转",0xff171719,()->PrivateRelaySettings.show(this,"")),"network");
         TextView background=sheet.action(content,"后台断开时间    "+BackgroundConnection.selected(getPreferences(0)).title,0xff171719,()->{});
         settingsIcon(background,"history");
         background.setOnClickListener(v->{
@@ -297,35 +400,53 @@ public class Main extends Activity {
             }
             picker.show();
         });
-        String[] qualities={"auto","responsive","smooth","hd","original"};
-        String[] labels={"自动","帧率优先","流畅","高清","原画"};
         TextView quality=sheet.action(content,"画质偏好",0xff171719,()->{});
         int initial=Math.max(0,Arrays.asList(qualities).indexOf(getPreferences(0).getString("remoteVideoQuality","auto")));
-        settingsIcon(quality,"monitor");quality.setText("画质偏好    "+labels[initial]);
-        quality.setOnClickListener(v->{
-            StationSheet picker=new StationSheet(this,"画质偏好");
-            LinearLayout group=picker.group();
-            String current=getPreferences(0).getString("remoteVideoQuality","auto");
-            for(int i=0;i<labels.length;i++){
-                final int index=i;
-                picker.action(group,labels[i]+(current.equals(qualities[i])?"    ✓":""),Color.BLACK,()->{
-                    picker.dismiss();
-                    if(current.equals(qualities[index]))return;
-                    getPreferences(0).edit().putString("remoteVideoQuality",qualities[index]).apply();
-                    quality.setText("画质偏好    "+labels[index]);
-                    ocean.prioritizeVideo(watching()&&"responsive".equals(qualities[index]));
-                    if(paired)start();
-                });
-            }
-            TextView hint=text("帧率优先会在查看电脑时暂停鲨鱼动画，优先保证画面跟手。原画最长边 4096 像素。实际帧率受电脑采集、网络和手机解码能力影响。",13);
-            hint.setPadding(dp(16),dp(12),dp(16),dp(16));picker.body.addView(hint);
-            picker.show();
-        });
+        settingsIcon(quality,"monitor");quality.setText("画质偏好    "+qualityLabels[initial]);
+        quality.setOnClickListener(v->showQuality(quality));
+        sheet.show();
+    }
+    private static final String[] qualities={"auto","responsive","smooth","hd","original"};
+    private static final String[] qualityLabels={"自动","帧率优先","流畅","高清","原画"};
+    String activeQuality(){
+        int i=Arrays.asList(qualities).indexOf(getPreferences(0).getString("remoteVideoQuality","auto"));
+        return qualityLabels[Math.max(i,0)];
+    }
+    void showQuality(TextView quality){
+        StationSheet picker=new StationSheet(this,"画质偏好");
+        LinearLayout group=picker.group();
+        String current=getPreferences(0).getString("remoteVideoQuality","auto");
+        for(int i=0;i<qualityLabels.length;i++){
+            final int index=i;
+            picker.action(group,qualityLabels[i]+(current.equals(qualities[i])?"    ✓":""),Color.BLACK,()->{
+                picker.dismiss();
+                if(current.equals(qualities[index]))return;
+                getPreferences(0).edit().putString("remoteVideoQuality",qualities[index]).apply();
+                if(quality!=null)quality.setText("画质偏好    "+qualityLabels[index]);
+                ocean.prioritizeVideo(watching()&&"responsive".equals(qualities[index]));
+                if(paired)start();
+            });
+        }
+        TextView hint=text("帧率优先会在查看电脑时暂停鲨鱼动画，优先保证画面跟手。原画最长边 4096 像素。实际帧率受电脑采集、网络和手机解码能力影响。",13);
+        hint.setPadding(dp(16),dp(12),dp(16),dp(16));picker.body.addView(hint);
+        picker.show();
+    }
+    private void userPreferences(){
+        StationSheet sheet=new StationSheet(this,"用户偏好");
+        sheet.navigationPage("用户偏好");
+        LinearLayout content=sheet.group();
+        Switch landscape=sheet.toggle(content,"全屏自动横屏",getPreferences(0).getBoolean("fullscreenLandscape",true));
+        settingsIcon(landscape,"monitor");
+        landscape.setOnCheckedChangeListener((v,on)->getPreferences(0).edit().putBoolean("fullscreenLandscape",on).apply());
+        Switch lens=sheet.toggle(content,"长按局部放大",getPreferences(0).getBoolean("loupe",false));
+        settingsIcon(lens,"monitor");
+        lens.setOnCheckedChangeListener((v,on)->getPreferences(0).edit().putBoolean("loupe",on).apply());
         Switch sharks=sheet.toggle(content,"鲨鱼动画",getPreferences(0).getBoolean("swimming",true));
         sharks.setOnCheckedChangeListener((v,on)->{getPreferences(0).edit().putBoolean("swimming",on).apply();if(ocean!=null){ocean.setVisibility(on?View.VISIBLE:View.INVISIBLE);if(on)ocean.onResume();else ocean.onPause();}});
         TextView sensitivity=sheet.action(content,"触摸板灵敏度",0xff171719,()->{});
         sensitivity.setOnClickListener(v->showSensitivity(sensitivity));sensitivity.setText("触摸板灵敏度    "+getPreferences(0).getInt("pointerGain",55)+"%");
         settingsIcon(sensitivity,"hand");settingsIcon(sharks,"brand_fin");
+        content=sheet.group();
         Switch glow=sheet.toggle(content,"录音光晕",getPreferences(0).getBoolean("voiceLight",true));glow.setOnCheckedChangeListener((v,on)->getPreferences(0).edit().putBoolean("voiceLight",on).apply());
         Switch ripple=sheet.toggle(content,"全屏光波",getPreferences(0).getBoolean("windowWave",true));
         settingsIcon(glow,"voice_wave");settingsIcon(ripple,"water_lines");
@@ -334,6 +455,12 @@ public class Main extends Activity {
         send.setOnCheckedChangeListener((v,on)->getPreferences(0).edit().putBoolean("sendMotion",on).apply());
         Switch touch=sheet.toggle(content,"触感反馈",getPreferences(0).getBoolean("stationHaptics",true));settingsIcon(touch,"hand");
         touch.setOnCheckedChangeListener((v,on)->getPreferences(0).edit().putBoolean("stationHaptics",on).apply());
+        sheet.show();
+    }
+    private void noticePreferences(){
+        StationSheet sheet=new StationSheet(this,"通知与语音");
+        sheet.navigationPage("通知与语音");
+        LinearLayout content=sheet.group();
         Switch voiceToggle=sheet.toggle(content,"AI 语音转文字",getPreferences(0).getBoolean("voiceConsent",false));
         settingsIcon(voiceToggle,"voice_wave");
         voiceToggle.setOnCheckedChangeListener((v,on)->{
@@ -342,20 +469,6 @@ public class Main extends Activity {
                 ()->getPreferences(0).edit().putBoolean("voiceConsent",true).apply(),()->voiceToggle.setChecked(false));
         });
         sheet.action(sheet.group(),"锁屏与任务提醒",0xff171719,()->AlertCheck.show(this));
-        LinearLayout legal=sheet.group();
-        settingsIcon(sheet.action(legal,"隐私政策",0xff171719,()->visit("privacy")),"privacy");
-        settingsIcon(sheet.action(legal,"支持与联系",0xff171719,()->visit("support")),"support");
-        String versionName="";
-        try{versionName=getPackageManager().getPackageInfo(getPackageName(),0).versionName;}catch(android.content.pm.PackageManager.NameNotFoundException ignored){}
-        LinearLayout about=sheet.group();TextView version=text("当前版本     "+versionName,16);version.setPadding(dp(16),dp(14),dp(16),dp(14));version.setGravity(Gravity.START);about.addView(version);
-        sheet.action(about,"检查更新",0xff1476d9,releases::manualCheck);
-        sheet.action(about,"提交反馈",0xff1476d9,feedback::open);
-        LinearLayout accounts=sheet.group();TextView account=text(email,16);account.setPadding(dp(16),0,dp(16),0);account.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);accounts.addView(account,-1,dp(48));settingsIcon(account,"new_account");
-        sheet.action(accounts,"退出登录",0xffb63c34,()->StationSheet.confirm(this,"退出当前账号？",null,"退出登录",true,()->{
-            sheet.dismiss();stopService(new Intent(this,TaskAlerts.class));getSystemService(NotificationManager.class).cancelAll();
-            getSharedPreferences("sharkode",0).edit().clear().commit();recreate();
-        },null));
-        TextView filing=text("Community",11);filing.setTextColor(0xff777772);filing.setPadding(0,dp(18),0,dp(12));sheet.body.addView(filing);
         sheet.show();
     }
     private void visit(String page){startActivity(new Intent(Intent.ACTION_VIEW,android.net.Uri.parse("https://gateway.example.invalid/"+page+"/")));}
@@ -375,7 +488,7 @@ public class Main extends Activity {
                 if(watching())start();
             });
         }
-        TextView hint=text("全自动会根据延迟和稳定性选择线路。手机和电脑均更新后，连接中也能自动切换。\n\n选择 Tailscale 优先时，请使用系统 Tailscale 或已在“设置 → 内置 Tailscale”启用的内置节点，并确保手机和电脑在同一 tailnet 且可以互访。首选线路不可用时会自动尝试其他方式。",13);
+        TextView hint=text("全自动会根据延迟和稳定性选择线路。手机和电脑均更新后，连接中也能自动切换。\n\n选择 Tailscale 优先时，请在手机和电脑上开启 Tailscale，并确保两端可以互访。首选线路不可用时会自动尝试其他方式。",13);
         hint.setPadding(dp(16),dp(12),dp(16),dp(16));
         picker.body.addView(hint);
         picker.show();
@@ -446,6 +559,7 @@ public class Main extends Activity {
     boolean microphone(){if(checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)==android.content.pm.PackageManager.PERMISSION_GRANTED)return true;requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO},8);return false;}
     Bitmap friendPoster;
     protected void onActivityResult(int request,int result,Intent data){super.onActivityResult(request,result,data);
+        if(request==CanvasFiles.PICK){if(canvas!=null)canvas.files.picked(result==RESULT_OK?data:null);return;}
         if(request==71){
             Bitmap poster=friendPoster;friendPoster=null;
             if(result==RESULT_OK&&poster!=null&&data!=null&&data.getData()!=null)network.execute(()->{
@@ -457,6 +571,11 @@ public class Main extends Activity {
             return;
         }
         if(request==7 && result==RESULT_OK)feedback.picked(data);
+        if(request==85&&result==RESULT_OK&&data!=null){
+            String raw=data.getStringExtra("pair");
+            if(raw!=null&&raw.startsWith("sharkode-relay:"))PrivateRelaySettings.show(this,raw.substring("sharkode-relay:".length()));
+            return;
+        }
         if(request==5 && result==RESULT_OK && data!=null && data.hasExtra("pair"))connectPair(data.getStringExtra("pair"));
         if(request==4)attachments.picked(result==RESULT_OK&&data!=null?data.getData():null);
     }
@@ -517,6 +636,7 @@ public class Main extends Activity {
     public void onRequestPermissionsResult(int request,String[] permissions,int[] results){
         super.onRequestPermissionsResult(request,permissions,results);
         if(request==11&&results.length>0&&results[0]==0)TaskAlerts.configure(this);
+        if(request==85&&results.length>0&&results[0]==0)PrivateRelaySettings.scan(this);
         if(request==9){if(results.length>0 && results[0]==0)scanPair();else note("可在绑定电脑中粘贴配对链接");}
     }
     private boolean pairing;
@@ -560,7 +680,9 @@ public class Main extends Activity {
                 if(!device.equals(host.deviceId())){
                     HostClient next=new HostClient();next.restore(new JSONObject(entry.toString()).put("token",host.voiceToken()));host=next;windows=new JSONArray();instance="";video.execute(direct::close);
                 }
-                computer=entry.optString("computer");target=window;lastWindowName=intent.getStringExtra("source");windowsHost=entry.optBoolean("windowsHost");paired=true;save();layout();intent.setAction(null);
+                boolean chat=window.startsWith("chat/");
+                canvasTarget=chat?window:"";getPreferences(0).edit().putBoolean("canvas",chat).apply();
+                computer=entry.optString("computer");target=chat?"desktop":window;lastWindowName=intent.getStringExtra("source");windowsHost=entry.optBoolean("windowsHost");paired=true;save();layout();intent.setAction(null);
             }catch(Exception ex){note("请重新选择电脑窗口");}
             break;
         }
@@ -572,12 +694,12 @@ public class Main extends Activity {
         sheet.show(target,id->chooseWindow(id,sheet.capabilities));
     }
     private void chooseWindow(String id){chooseWindow(id,null);}
-    private void chooseWindow(String id,DirectPreview.Capabilities capabilities){fullscreen.exit();if(target.equals(id)&&(!frame.isEmpty()||id.isEmpty()))return;wave.change(getPreferences(0).getBoolean("windowWave",true),()->{boolean rebuild=target.isEmpty()||id.isEmpty();
+    private void chooseWindow(String id,DirectPreview.Capabilities capabilities){speaker.stop();fullscreen.exit();if(target.equals(id)&&(!frame.isEmpty()||id.isEmpty()))return;wave.change(getPreferences(0).getBoolean("windowWave",true),()->{boolean rebuild=target.isEmpty()||id.isEmpty();
         sky.reset();voiceDock.cancelRecording();releaseCommand();stage.resetTarget();target=id;selectedCapabilities=id.isEmpty()?null:capabilities;keyboard=false;stage.requestLayout();
         if(rebuild){
-            privacyScreen.stop();controls.clear();inputEnabled=false;scrollToBottom=false;frame="";
+            privacyScreen.stop();controls.clear();inputEnabled=false;frame="";
             video.execute(()->{avc.close();direct.close();});save();layout();return;
-        }scrollToBottom=false;selectedWindow.setText(targetName());windowIcon();still.setImageDrawable(null);still.setVisibility(View.VISIBLE);note("正在连接窗口");save();dock();start();});}
+        }selectedWindow.setText(targetName());windowIcon();still.setImageDrawable(null);still.setVisibility(View.VISIBLE);note("正在连接窗口");save();dock();start();});}
     final PointerQueue controls=new PointerQueue();
     volatile boolean sendingControl;
     private volatile int controlBarrier;
@@ -626,7 +748,10 @@ public class Main extends Activity {
             pendingTextEpoch=generation;
         }
         OpeningTrace trace=opening;if(trace!=null)trace.interacted();
-        controls.add(kind,args);
+        if("padRelative".equals(kind) && display!=null) {
+            PointerQueue.Entry e=display.project(args);
+            controls.add(e);
+        }else controls.add(kind,args);
         drainControls();
     }
     void drainControls(){
@@ -657,7 +782,7 @@ public class Main extends Activity {
                 if(revision!=controls.revision()||epoch!=generation||destination!=host||!currentInstance.equals(instance)||currentFrame.isEmpty())continue;
                 JSONObject params=obj();
                 for(int i=0;i<entry.args.length;i++)params.put("_"+i,entry.args[i]);
-                JSONObject action=obj("id",UUID.randomUUID().toString(),"instance",currentInstance,"frame",currentFrame,"gesture",obj(entry.kind,params));
+                JSONObject action=obj("id",entry.id,"instance",currentInstance,"frame",currentFrame,"gesture",obj(entry.kind,params));
                 boolean p2p=direct.control(destination,action);
                 if(revision!=controls.revision()||epoch!=generation||destination!=host||!currentInstance.equals(instance))continue;
                 if(!p2p)destination.handle("remote",obj("control",obj("_0",action)));
@@ -687,6 +812,7 @@ public class Main extends Activity {
         });
     }
     void start(){
+        if(canvas!=null)return;
         DirectPreview.Capabilities hint=selectedCapabilities;
         selectedCapabilities=null;
         dismissConnectionSheet();
@@ -714,7 +840,10 @@ public class Main extends Activity {
             }catch(HostClient.UpgradeRequired required){
                 if(epoch==generation)upgradeRequired(epoch);
                 return;
-            }catch(Exception unavailable){ /* Older hosts can still provide a snapshot. */ }
+            }catch(Exception unavailable){
+                // A transient status failure does not prove the host lacks ICE.
+                startVideo=!destination.deviceId().isEmpty();
+            }
             if(epoch!=generation||destination!=host||paused||preview.cancelled())return;
             // onResume may precede surfaceCreated. A warm connection can
             // return the only IDR on a quiet desktop within that interval.
@@ -778,7 +907,8 @@ public class Main extends Activity {
     void fetch(int epoch,String win,double cursor,boolean motion,PreviewRequest preview){
         if(epoch!=generation||paused)return;
         if(retryEpoch!=epoch){retryEpoch=epoch;retryCount=0;}
-        double next=cursor;boolean use=motion;int delay=65;
+        double next=cursor;boolean use=motion;int delay=65,idleDelay=0;
+        RelayIdle idle=relayIdle;
         try{
             JSONObject req=motion?obj("videoWindow",obj("_0",win.equals("desktop")?"$main-display":win,"_1",cursor)):DirectPreview.snapshot(win);
             if(motion){
@@ -787,9 +917,15 @@ public class Main extends Activity {
                 req.put("relayQuality","responsive".equals(quality)?"smooth":quality);
             }
             if(!motion&&opening!=null)opening.card.relay(2);
+            if(!motion)idle.hint(req);
             JSONObject s=motion?direct.fetch(this,host,req,preview):host.handle("remote",req,preview);if(epoch!=generation)return;
             if(s.has("hostPlatform"))preview.hostMode.observe(s.optString("hostPlatform"),s.optBoolean("supportsPeer",preview.hostMode.canConnect()));
             JSONObject f=s.optJSONObject("frame");
+            if(motion&&direct.lastDirect())idle.direct();
+            else if((!motion||direct.lastRelay())&&f!=null){
+                idle.restore(f);
+                idleDelay=idle.receive(SystemClock.elapsedRealtime(),f.optString("jpeg"));
+            }
             if(!motion&&f==null)throw new java.io.IOException("电脑暂未返回画面，请检查屏幕录制权限");
             if(f!=null){
                 OpeningTrace trace=opening;
@@ -810,22 +946,25 @@ public class Main extends Activity {
                 final int sourceW=bmp!=null?bmp.getWidth():encoded?avc.width():0;
                 final int sourceH=bmp!=null?bmp.getHeight():encoded?avc.height():0;
                 String frameId=f.optString("id");
+                JSONObject pointer=f.optJSONObject("pointer");
                 s.remove("frame");s.remove("motionFrames");
                 postFrame(moving&&bmp==null&&motion,()->{if(epoch!=generation)return;boolean isWindowsHost=s.has("hostPlatform") ? "windows".equals(s.optString("hostPlatform")) : s.optBoolean("supportsManualInput") && !s.optBoolean("supportsMacGestures");
                 boolean extra=isWindowsHost && s.optBoolean("supportsWindowsKeys");
                 boolean changeLayout=windowsHost!=isWindowsHost || windowsKeys!=extra;
                 windowsHost=isWindowsHost;windowsKeys=extra;
                 if(changeLayout && keyboard) dock();
-                if(!instance.equals(s.optString("instance"))){controls.clear();pendingTextEpoch=-1;}instance=s.optString("instance");privacyScreen.frame();boolean first=frame.isEmpty();
+                if(!instance.equals(s.optString("instance"))){controls.clear();pendingTextEpoch=-1;rightDrag=false;}instance=s.optString("instance");boolean first=frame.isEmpty();
+                if(display!=null&&(moving||bmp!=null))display.receivePointer(pointer,first);
                 String name=s.optString("computer");
                 if(first&&!name.isEmpty()&&!name.equals(computer)){
                     computer=name;selectedComputer.setText(devices.displayName(host.deviceId(),name));save();
                 }
                 if(!commandId.isEmpty()&&!commandInstance.equals(instance))releaseCommand();
                 commandCapable=s.optBoolean("supportsCommandHold",commandCapable);
-                fluidScroll=s.optBoolean("supportsFluidScroll",fluidScroll);boolean canScroll=s.optBoolean("supportsScrollToBottom");if(scrollToBottom!=canScroll){scrollToBottom=canScroll;stage.requestLayout();}frame=frameId;inputEnabled=s.optBoolean("inputEnabled");if(first)note("");
+                fluidScroll=s.optBoolean("supportsFluidScroll",fluidScroll);frame=frameId;privacyScreen.frame();inputEnabled=s.optBoolean("inputEnabled");if(first)note("");
                 pointerPad=s.optBoolean("supportsPointerPad",pointerPad);
-                sky.observe(s.optString("hostPlatform"));fullscreen.updateControls();
+                rightDrag=s.optBoolean("supportsRightDrag",rightDrag);
+                sky.observe(s.optString("hostPlatform"),s.optBoolean("remoteMicrophone"),s.optBoolean("remotePilot"));fullscreen.updateControls();
                 if(restoreFullscreen&&!frame.isEmpty()){restoreFullscreen=false;if(fullscreen.available())fullscreen.request();}
                 if(sourceW>0&&sourceH>0&&(w!=sourceW||h!=sourceH)){
                     w=sourceW;h=sourceH;stage.requestLayout();
@@ -847,12 +986,25 @@ public class Main extends Activity {
         }catch(HostClient.UpgradeRequired required){
             upgradeRequired(epoch);
             return;
+        }catch(DirectPreview.CaptureFailure capture){
+            if(epoch!=generation||paused)return;
+            if(opening!=null){opening.mark("captureError");opening.finish();}
+            avc.close();direct.close();pendingVideoUi=new AtomicReference<>();
+            main.post(()->{
+                if(epoch!=generation||paused)return;
+                releaseCommand();controls.clear();frame="";inputEnabled=false;wave.clear();
+                fullscreen.exit();note(capture.getMessage()+" · 点此重试");
+                message.setOnClickListener(v->{if(epoch==generation&&!paused)start();});
+            });
+            return;
         }catch(HostClient.RelayDenied denied){
+            if(epoch!=generation||paused)return;
             if(opening!=null)opening.card.relay(5);
             if(direct.negotiating()){
                 main.postDelayed(()->{if(epoch==generation&&!paused)video.execute(()->fetch(epoch,win,cursor,true,preview));},150);
                 return;
             }
+            if(opening!=null){opening.mark("denied");opening.finish();}
             avc.close();direct.close();pendingVideoUi=new AtomicReference<>();
             main.post(()->{
                 if(epoch!=generation||paused)return;
@@ -901,6 +1053,11 @@ public class Main extends Activity {
                 message.setOnClickListener(v->{if(generation==epoch&&!paused)start();});}});
         }
         final double n=next;final boolean m=use;
+        if(idleDelay!=0){
+            final int wait=idleDelay;
+            main.post(()->idleWait(epoch,()->video.execute(()->fetch(epoch,win,0,m,preview)),wait));
+            return;
+        }
         if(delay==0){
             if(epoch==generation&&!paused)try{video.execute(()->fetch(epoch,win,n,m,preview));}
             catch(RejectedExecutionException stopped){if(!video.isShutdown())throw stopped;}
@@ -912,7 +1069,7 @@ public class Main extends Activity {
         if(paused&&!video.isShutdown())video.execute(direct::close);
     };
     protected void onPause(){
-        super.onPause();TailnetSettings.pause(this);releases.pause();
+        if(canvas!=null)canvas.sleep();speaker.stop();TailnetSettings.pause(this);super.onPause();releases.pause();
         if(!releases.required)pauseRemote(watching()&&!isFinishing()&&!frame.isEmpty()
             ?BackgroundConnection.selected(getPreferences(0)):BackgroundConnection.NOW);
     }
@@ -920,7 +1077,8 @@ public class Main extends Activity {
     void pauseRemote(){pauseRemote(BackgroundConnection.NOW);}
     private void pauseRemote(BackgroundConnection option){
         main.removeCallbacks(expireBackground);
-        dismissConnectionSheet();privacyScreen.stop();wave.clear();voiceDock.cancelRecording();releaseCommand();
+        speaker.stop();dismissConnectionSheet();privacyScreen.pause(option.seconds>0);wave.clear();voiceDock.cancelRecording();releaseCommand();
+        fullscreen.cancelInput();
         paused=true;invalidatePreview();
         long at=SystemClock.elapsedRealtime(),revision=routeRevision;
         HostClient current=host;
@@ -932,6 +1090,6 @@ public class Main extends Activity {
         if(ocean!=null)ocean.onPause();
     }
     protected void onResume(){super.onResume();if(refreshAlertCheck!=null)refreshAlertCheck.run();releases.resume(releaseBuild);if(!releases.required)resumeRemote();}
-    void resumeRemote(){main.removeCallbacks(expireBackground);if(checkout!=null)checkout.resume();if(refreshMembership!=null)refreshMembership.run();if(!email.isEmpty()){TaskAlerts.resume(this);if(stage!=null)stage.glyphs();}resuming=paused;paused=false;if(ocean!=null&&ocean.getVisibility()==View.VISIBLE)ocean.onResume();if(paired)start();resuming=false;TailnetSettings.observe(this);}
-    protected void onDestroy(){TailnetSettings.release(this);main.removeCallbacks(expireBackground);sky.close();releases.close();if(observingNetwork)getSystemService(android.net.ConnectivityManager.class).unregisterNetworkCallback(routeChange);privacyScreen.close();main.removeCallbacks(resumeRoute);invalidatePreview();network.shutdownNow();inputLane.shutdown();video.execute(()->{avc.close();direct.close();});video.shutdown();super.onDestroy();}
+    void resumeRemote(){if(canvas!=null){canvas.wake();TaskAlerts.resume(this);TailnetSettings.observe(this);return;}main.removeCallbacks(expireBackground);if(checkout!=null)checkout.resume();if(refreshMembership!=null)refreshMembership.run();if(!email.isEmpty()){TaskAlerts.resume(this);if(stage!=null)stage.glyphs();}resuming=paused;if(resuming)route.settle();paused=false;if(ocean!=null&&ocean.getVisibility()==View.VISIBLE)ocean.onResume();if(paired)start();resuming=false;TailnetSettings.observe(this);}
+    protected void onDestroy(){TailnetSettings.release(this);if(canvas!=null){canvas.dismiss();canvas=null;}main.removeCallbacks(expireBackground);sky.close();releases.close();if(observingNetwork)getSystemService(android.net.ConnectivityManager.class).unregisterNetworkCallback(routeChange);privacyScreen.close();main.removeCallbacks(resumeRoute);invalidatePreview();network.shutdownNow();inputLane.shutdown();video.execute(()->{avc.close();direct.close();});video.shutdown();super.onDestroy();}
 }

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestConsoleRecordsPagingAndPrivacy(t *testing.T) {
@@ -306,5 +307,86 @@ func TestAndroidOrderHistory(t *testing.T) {
 		if query == "" && (out.Summary.Amounts["CNY"] != 18500 || out.Summary.Unknown != 1) {
 			t.Fatal(out.Summary)
 		}
+	}
+}
+
+func TestTransactionCalendarAndSalesTrend(t *testing.T) {
+	dir := t.TempDir()
+	b, err := openBusiness(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.db.Close()
+	g := gateway{dir: dir, biz: b}
+	now := time.Now()
+	date := bizDate(now).AddDate(0, 0, -2)
+	start := date.Add(-8 * time.Hour)
+	g.fx.Store(&referenceRates{now.UTC().Format(time.DateOnly), map[string]float64{"CNY": 7, "USD": 1}})
+	if err = b.db.Update(func(tx *bolt.Tx) error {
+		for i, stamp := range []int64{start.UnixMilli() - 1, start.UnixMilli(), start.Add(time.Hour).UnixMilli(), start.Add(24*time.Hour).UnixMilli() - 1, start.Add(24 * time.Hour).UnixMilli(), 0, start.Add(2 * time.Hour).UnixMilli()} {
+			price := int64(1000)
+			row := sale{Owner: "member", SKU: memberSKU, Currency: "CNY", Purchased: stamp, Signed: now.UnixMilli(), Price: &price, Revoked: i == 6}
+			if i == 2 {
+				row.Currency = "USD"
+			}
+			if i == 4 {
+				row.Currency = "ZZZ"
+			}
+			if err := save(tx, "transactions", fmt.Sprint(i), row); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	handler := g.adminHandler()
+	type result struct {
+		Summary transactionSummary
+		Rows    []consoleRecord
+		Total   int
+	}
+	read := func(params string, code int) result {
+		t.Helper()
+		r := httptest.NewRequest("GET", "/api/records/transactions?page=1&pageSize=10"+params, nil)
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		var res result
+		if w.Code != code || code == 200 && json.Unmarshal(w.Body.Bytes(), &res) != nil {
+			t.Fatalf("%s: %d %s", params, w.Code, w.Body.String())
+		}
+		return res
+	}
+	day := date.Format(time.DateOnly)
+	window := "&start=" + day + "&end=" + day
+	res := read(window, 200)
+	if res.Total != 4 || res.Rows[0].ID != "3" || res.Rows[3].ID != "1" || res.Rows[3].FirstPaid || res.Summary.Revoked != 1 || len(res.Summary.Trend) != 1 {
+		t.Fatalf("day filtering %+v", res)
+	}
+	if cal := read(window+"&calendar=1", 200); cal.Total != res.Total || cal.Summary.Positive != res.Summary.Positive || len(cal.Summary.Trend) != 3 {
+		t.Fatal("calendar must retain surrounding days without changing selected orders", cal)
+	}
+	point := res.Summary.Trend[0]
+	if point.Date != day || point.PaidOrders != 3 || point.CNYCents == nil || *point.CNYCents != 900 {
+		t.Fatalf("currency basket %+v", point)
+	}
+	if got := read(window+"&sort=purchaseAsc", 200); got.Rows[0].ID != "1" || got.Rows[3].ID != "3" {
+		t.Fatal(got)
+	}
+	if got := read(window+"&state=revoked", 200); got.Total != 1 || len(got.Summary.Trend) != 0 {
+		t.Fatal(got)
+	}
+	if got := read("&sort=purchaseAsc", 200); got.Total != 7 || got.Rows[6].At != nil || got.Summary.Undated != 1 || len(got.Summary.Trend) != 3 || got.Summary.Trend[2].CNYCents != nil {
+		t.Fatal(got)
+	}
+	read("&start="+day, 400)
+	read("&start=2001-01-01&end="+day, 400)
+	report, err := g.growth(3, date.AddDate(0, 0, 2), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, bad, empty := report.Days[0], report.Days[1], report.Days[2]
+	if a.DailyPayers != 1 || a.PaidOrders != 3 || a.CNYCents == nil || *a.CNYCents != 900 || bad.CNYCents != nil || empty.CNYCents == nil || *empty.CNYCents != 0 {
+		t.Fatalf("growth %+v", report.Days)
 	}
 }

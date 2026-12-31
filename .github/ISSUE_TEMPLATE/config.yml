@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全问题（私下报告）· Security reports
+    url: https://github.com/challmy/Sharkode/blob/main/CONTRIBUTING.md#%E6%8A%A5%E5%91%8A%E5%AE%89%E5%85%A8%E9%97%AE%E9%A2%98
+    about: 未授权访问、数据泄露或账号风险请私下邮件，不要公开贴凭据、网络地址、配对码或未脱敏日志。Report security issues privately; do not post credentials, network addresses, pairing codes, or unsanitized logs publicly.
+  - name: Gitee 镜像反馈
+    url: https://gitee.com/tyro-ch/sharkode-community/issues
+    about: 也可以在 Gitee 反馈，请只选一处，避免重复。You may also report on Gitee; please pick one tracker only.

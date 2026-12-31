@@ -25,6 +25,7 @@ func TestLocalLedgerPreview(t *testing.T) {
 	defer b.db.Close()
 	g := gateway{dir: dir, biz: b}
 	today := time.Now().UTC().Add(8 * time.Hour)
+	g.fx.Store(&referenceRates{today.Format(time.DateOnly), map[string]float64{"CNY": 7.8, "USD": 1.1, "EUR": 1}})
 	day := func(i int) string { return today.AddDate(0, 0, i).Format("2006-01-02") }
 	if err := b.db.Update(func(tx *bolt.Tx) error {
 		for i := 0; i < 37; i++ {
@@ -49,7 +50,7 @@ func TestLocalLedgerPreview(t *testing.T) {
 		for i := 0; i < 36; i++ {
 			price := []int64{9800, 26800, 88800}[i%3]
 			at := time.Now().Add(-time.Duration(i*9) * time.Hour)
-			item := sale{SKU: []string{memberSKU, quarterlySKU, yearlySKU}[i%3], Owner: fmt.Sprintf("studio-%03d", i+1), Signed: at.UnixMilli(), Until: at.AddDate(0, []int{1, 3, 12}[i%3], 0).Unix(), Price: &price, Currency: "CNY"}
+			item := sale{SKU: []string{memberSKU, quarterlySKU, yearlySKU}[i%3], Owner: fmt.Sprintf("studio-%03d", i+1), Purchased: at.UnixMilli(), Signed: at.UnixMilli(), Until: at.AddDate(0, []int{1, 3, 12}[i%3], 0).Unix(), Price: &price, Currency: "CNY"}
 			if i%7 == 1 {
 				item.Currency = "USD"
 				price = 4990
@@ -76,7 +77,17 @@ func TestLocalLedgerPreview(t *testing.T) {
 		}
 		for i := -13; i <= 0; i++ {
 			n := (i + 14) % 7
-			for key, count := range map[string]int{"attempt": 10000, "direct": []int{9912, 9929, 9925, 9936, 9942, 9936, 9942}[n], "ws": []int{198, 207, 186, 183, 175, 165, 132}[n] * 10000000, "rpc": 50000} {
+			for j := 0; j < 12; j++ {
+				direct := 10 + (n+j)%9
+				for key, count := range map[string]int{"start": 21, "directFirst": direct, "relayFirst": 20 - direct, "promoted": 1, "first": direct - 1, "outTimeout": 1} {
+					for _, path := range []string{"exp/ios.304.macos.304.wifi.auto.cold.open/", fmt.Sprintf("open15/%02d:%02d/", 9+j/4, j%4*15)} {
+						if err := bump(tx, "/transport/"+day(i)+"/"+path+key, count); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			for key, count := range map[string]int{"viewers": 100, "everDirect": 90 + n, "attempt": 10000, "direct": []int{9912, 9929, 9925, 9936, 9942, 9936, 9942}[n], "ws": []int{198, 207, 186, 183, 175, 165, 132}[n] * 10000000, "rpc": 50000} {
 				if err := bump(tx, "/transport/"+day(i)+"/"+key, count); err != nil {
 					return err
 				}

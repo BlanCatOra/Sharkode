@@ -140,9 +140,18 @@ struct SpeechTranscript {
     socket?.cancel(with: .goingAway, reason: nil)
     socket = nil
   }
+  // Already mono, 16 kHz, signed little-endian PCM. Releasing the phone
+  // button explicitly flushes exactly one turn. A disconnect calls stop().
+  func pushPacket(_ data: Data) -> Bool {
+    guard let pipe, data.count == 640 || data.isEmpty else { return false }
+    if case .enqueued = pipe.yield(data) { return true }
+    return false
+  }
   func start(
-    format: AVAudioFormat, deviceToken: String? = nil, server: URL = SpeechGateway.server,
+    format: AVAudioFormat, pushToTalk: Bool = false, deviceToken: String? = nil,
+    server: URL = SpeechGateway.server,
     began: @escaping () -> Void = {}, phase: @escaping (String) -> Void = { _ in },
+    committed: @escaping (String) -> Void = { _ in },
     words: @escaping (String, Bool) -> Void, failed: @escaping (String) -> Void
   ) throws -> SpeechPCM {
     stop()
@@ -171,6 +180,7 @@ struct SpeechTranscript {
         while !Task.isCancelled && self.generation == id {
           var boundary = SpeechBoundary()
           var idleFrames = 0
+          var released = false
           var output = Data()
           var receive: Task<String, Error>?
           defer { receive?.cancel() }
@@ -178,12 +188,21 @@ struct SpeechTranscript {
             try Task.checkCancellation()
             if queued.count < 640 {
               guard let piece = try await input.next() else { return }
-              queued.append(piece)
-              continue
+              if pushToTalk && piece.isEmpty {
+                guard socket != nil else {
+                  failed("没听清，请重新按住说话")
+                  return
+                }
+                released = true
+              } else {
+                queued.append(piece)
+                continue
+              }
             }
             let packet = Data(queued.prefix(640))
-            queued.removeFirst(640)
-            guard let piece = boundary.accept(packet) else {
+            queued.removeFirst(packet.count)
+            let payload = pushToTalk ? (pcm: packet, end: released) : boundary.accept(packet)
+            guard let piece = payload else {
               idleFrames += 1
               if idleFrames == 250 { phase("未检测到说话声") }
               continue
@@ -223,6 +242,7 @@ struct SpeechTranscript {
                     if update.done { return next }
                     guard !Command.trim(next).isEmpty else { continue }
                     words(next, false)
+                    if confirmed { committed(next) }
                   }
                 } catch {
                   ws.cancel(with: .goingAway, reason: nil)
@@ -260,6 +280,7 @@ struct SpeechTranscript {
           let hasTail = !Command.trim(text).isEmpty
           phase(hasTail ? "正在听" : "没听清，请再说一次")
           words(text, true)
+          if pushToTalk { return }
         }
       } catch {
         guard generation == id, !Task.isCancelled else { return }

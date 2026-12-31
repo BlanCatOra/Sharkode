@@ -64,23 +64,44 @@ type addrSummary struct{ v4, v6, mapped4, global6 bool }
 
 func summarize(sdp string) (a addrSummary) {
 	for _, l := range strings.Split(sdp, "\n") {
-		f := strings.Fields(l)
-		if len(f) < 8 || !strings.HasPrefix(l, "a=candidate:") || !strings.EqualFold(f[2], "udp") {
-			continue
-		}
-		ip, e := netip.ParseAddr(f[4])
-		if e != nil {
-			continue
-		}
-		if ip.Is4() {
-			a.v4 = true
-			a.mapped4 = a.mapped4 || f[7] == "srflx"
-		} else {
-			a.v6 = true
-			a.global6 = a.global6 || ip.As16()[0]&0xe0 == 0x20
+		if line, ok := strings.CutPrefix(l, "a=candidate:"); ok {
+			a.include(line)
 		}
 	}
 	return
+}
+
+func (a *addrSummary) include(line string) {
+	f := strings.Fields(line)
+	if len(f) < 8 || !strings.EqualFold(f[2], "udp") {
+		return
+	}
+	ip, e := netip.ParseAddr(f[4])
+	if e != nil {
+		return
+	}
+	ip = ip.Unmap()
+	if ip.Is4() {
+		a.v4 = true
+		a.mapped4 = a.mapped4 || f[7] == "srflx" && publicMapping(ip)
+	} else {
+		a.v6 = true
+		a.global6 = a.global6 || ip.As16()[0]&0xe0 == 0x20
+	}
+}
+
+// Pion sends trickled addresses to the ICE transport without rewriting
+// RemoteDescription. Include only candidates accepted for this generation.
+func (p *Link) remoteSummary(sdp string) addrSummary {
+	b := summarize(sdp)
+	p.updates.Lock()
+	defer p.updates.Unlock()
+	if p.updates.applied > 0 {
+		for line := range p.updates.seen {
+			b.include(line)
+		}
+	}
+	return b
 }
 
 // Use the current descriptions including late updates, never send actual addresses.
@@ -92,7 +113,7 @@ func (p *Link) FailureCategory() string {
 	if l == nil || r == nil {
 		return "answer"
 	}
-	a, b := summarize(l.SDP), summarize(r.SDP)
+	a, b := summarize(l.SDP), p.remoteSummary(r.SDP)
 	switch {
 	case !a.v4 && !a.v6 || !b.v4 && !b.v6:
 		return "ice"

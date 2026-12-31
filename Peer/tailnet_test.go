@@ -173,7 +173,7 @@ func TestTailnetListenUDPStaysInOverlay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &routeNet{Net: base, overlay: map[netip.Addr]bool{ip4: true}, embedded: map[netip.Addr]bool{ip4: true}}
+	r := &routeNet{Net: base, overlay: map[netip.Addr]bool{ip4: true}, embedded: fake, owned: map[netip.Addr]bool{ip4: true}}
 	c, err := r.ListenUDP("udp4", &net.UDPAddr{IP: net.IP(ip4.AsSlice()), Port: 0})
 	if err != nil {
 		t.Fatal(err)
@@ -207,7 +207,7 @@ func TestTailnetListenUDPStaysInOverlay(t *testing.T) {
 	}
 
 	// An overlay address without an active node must fail, never fall back.
-	setCurrentTailnet(nil)
+	r.embedded = nil
 	if _, err = r.ListenUDP("udp4", &net.UDPAddr{IP: net.IP(ip4.AsSlice()), Port: 0}); !errors.Is(err, errTailnetUnavailable) {
 		t.Fatalf("offline overlay bind: %v", err)
 	}
@@ -232,8 +232,8 @@ func TestTailnetCoexistsWithSystemOverlay(t *testing.T) {
 	if !network.overlay[embeddedIP] || !network.overlay[systemIP] {
 		t.Fatalf("overlay addresses %+v", network.overlay)
 	}
-	if !network.embedded[embeddedIP] || network.embedded[systemIP] {
-		t.Fatalf("embedded ownership %+v", network.embedded)
+	if !network.owned[embeddedIP] || network.owned[systemIP] {
+		t.Fatalf("embedded ownership %+v", network.owned)
 	}
 
 	// A system overlay bind must use the OS socket, not the embedded node.
@@ -308,7 +308,7 @@ func TestTailnetStatusUsesRegisteredHostAndClearsStaleState(t *testing.T) {
 		Health:         []string{"example warning"},
 	})
 	var on tailnetStatus
-	if err := json.Unmarshal([]byte(TailnetStatus()), &on); err != nil {
+	if err := json.Unmarshal([]byte(AndroidTailnetStatus()), &on); err != nil {
 		t.Fatal(err)
 	}
 	if on.Hostname != "sharkode-pixel" || on.DNSName != "sharkode-pixel.tail.example.ts.net" {
@@ -323,7 +323,7 @@ func TestTailnetStatusUsesRegisteredHostAndClearsStaleState(t *testing.T) {
 
 	node.apply(&ipnstate.Status{BackendState: "NeedsLogin"})
 	var off tailnetStatus
-	if err := json.Unmarshal([]byte(TailnetStatus()), &off); err != nil {
+	if err := json.Unmarshal([]byte(AndroidTailnetStatus()), &off); err != nil {
 		t.Fatal(err)
 	}
 	if off.State != "NeedsLogin" || off.IP4 != "" || off.IP6 != "" || off.DNSName != "" ||
@@ -403,11 +403,11 @@ func TestTailnetUDPAdapter(t *testing.T) {
 func TestTailnetStatusJSON(t *testing.T) {
 	installFakeTailnet(t, nil)
 	var off tailnetStatus
-	raw := TailnetStatus()
+	raw := AndroidTailnetStatus()
 	if json.Unmarshal([]byte(raw), &off) != nil || off.Enabled || off.State != "Off" {
 		t.Fatalf("off status %s", raw)
 	}
-	if err := StopTailnet(); err != nil {
+	if err := StopAndroidTailnet(); err != nil {
 		t.Fatal(err)
 	}
 
@@ -431,7 +431,7 @@ func TestTailnetStatusJSON(t *testing.T) {
 		Health: []string{},
 	})
 	var on tailnetStatus
-	raw = TailnetStatus()
+	raw = AndroidTailnetStatus()
 	if err := json.Unmarshal([]byte(raw), &on); err != nil {
 		t.Fatal(raw)
 	}
@@ -446,7 +446,7 @@ func TestTailnetStatusJSON(t *testing.T) {
 
 	node.apply(&ipnstate.Status{BackendState: "NeedsLogin", AuthURL: "https://login.tailscale.com/a/test", Self: &ipnstate.PeerStatus{Expired: true}})
 	var login tailnetStatus
-	raw = TailnetStatus()
+	raw = AndroidTailnetStatus()
 	if err := json.Unmarshal([]byte(raw), &login); err != nil {
 		t.Fatal(raw)
 	}
@@ -479,7 +479,7 @@ func TestTailnetHostnameAndStartValidation(t *testing.T) {
 			t.Fatalf("hostname(%q) = %q, want %q", input, got, want)
 		}
 	}
-	if err := StartTailnet("", "host", "", ""); err == nil {
+	if err := StartAndroidTailnet("", "host", "", ""); err == nil {
 		t.Fatal("empty directory accepted")
 	}
 	if currentTailnet() != nil {

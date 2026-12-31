@@ -58,6 +58,12 @@ func TestRelayPolicy(t *testing.T) {
 	change("pro", 204)
 	call("/v1/preview/"+id+"/"+id+"/viewer", "ws", 402)
 	call("/v1/devices/"+id+"/call", "relay", 402)
+	var live struct{ Errors []relayRow }
+	w := httptest.NewRecorder()
+	g.adminHandler().ServeHTTP(w, withOperator(httptest.NewRequest("GET", "/api/overview/live?details=1", nil), operator{Role: "owner"}))
+	if err := json.Unmarshal(w.Body.Bytes(), &live); err != nil || len(live.Errors) != 1 || live.Errors[0].Account != user || live.Errors[0].Stage != "relay_pro_required" {
+		t.Fatalf("missing blocked user: %+v %v", live, err)
+	}
 	if _, ok := g.checkRelay(httptest.NewRecorder(), user, false); !ok {
 		t.Fatal("blocked signalling")
 	}

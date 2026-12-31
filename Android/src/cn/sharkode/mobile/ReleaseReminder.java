@@ -6,6 +6,9 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.widget.Toast;
+import android.view.View;
+import android.widget.FrameLayout;
+import android.widget.ProgressBar;
 import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -125,9 +128,22 @@ final class ReleaseReminder {
             .setCancelable(!force).setPositiveButton(official()?"立即更新":"前往官网",null);
         b.setNeutralButton(force?"重新检查":"官网下载",null);
         b.setNegativeButton(force?"官网下载":"稍后",null);
+        ProgressBar bar=new ProgressBar(owner,null,android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(100);
+        bar.setVisibility(View.GONE);
+        FrameLayout panel=new FrameLayout(owner);
+        int inset=Math.round(24*owner.getResources().getDisplayMetrics().density);
+        panel.setPadding(inset,0,inset,0);
+        panel.addView(bar,new FrameLayout.LayoutParams(-1,-2));
+        b.setView(panel);
         dialog=b.show();
         if(!force)owner.getPreferences(0).edit().putInt("seenRelease",target).apply();
         AlertDialog shown=dialog;
+        Runnable waiting=()->{
+            if(shown==dialog&&shown.isShowing()&&bar.getVisibility()==View.VISIBLE)
+                shown.getButton(-1).setText("等待网络…");
+        };
+        shown.setOnDismissListener(d->ui.removeCallbacks(waiting));
         String url=n.optString("downloadURL");
         shown.getButton(-3).setOnClickListener(v->{if(force)manualCheck();else browser(url);});
         if(force){
@@ -136,13 +152,25 @@ final class ReleaseReminder {
         shown.getButton(-1).setOnClickListener(v->{
             if(!official()){browser(url);return;}
             v.setEnabled(false);
+            shown.getButton(-1).setText("更新中…");
+            shown.setMessage("正在准备更新…");
+            bar.setIndeterminate(true);
+            bar.setVisibility(View.VISIBLE);
             worker.execute(()->{
                 try{
-                    ApkUpdate.prepare(owner,url,local,target,label->ui.post(()->{
-                        if(shown.isShowing())shown.setMessage(label);
+                    ApkUpdate.prepare(owner,url,local,target,(label,percent)->ui.post(()->{
+                        if(!shown.isShowing()||shown!=dialog)return;
+                        ui.removeCallbacks(waiting);
+                        shown.getButton(-1).setText("更新中…");
+                        if(percent!=100&&label.startsWith("正在下载"))ui.postDelayed(waiting,4000);
+                        bar.setIndeterminate(percent<0);
+                        if(percent>=0)bar.setProgress(percent);
+                        shown.setMessage(label);
                     }));
                     ui.post(()->{
                         if(!shown.isShowing()||shown!=dialog)return;
+                        ui.removeCallbacks(waiting);
+                        bar.setVisibility(View.GONE);
                         v.setEnabled(true);
                         shown.setMessage("更新包已校验，点击继续安装。首次安装可能需要允许此来源。");
                         shown.getButton(-1).setText("继续安装");
@@ -150,8 +178,11 @@ final class ReleaseReminder {
                     });
                 }catch(Exception ex){
                     ui.post(()->{
-                        if(!shown.isShowing())return;
+                        if(!shown.isShowing()||shown!=dialog)return;
+                        ui.removeCallbacks(waiting);
+                        bar.setVisibility(View.GONE);
                         v.setEnabled(true);
+                        shown.getButton(-1).setText("重试");
                         shown.setMessage("下载或校验失败，请检查网络和可用空间后重试，也可从官网下载完整包。");
                     });
                 }

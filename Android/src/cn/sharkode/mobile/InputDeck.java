@@ -68,8 +68,9 @@ final class InputDeck extends LinearLayout {
         final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
         final int slop=ViewConfiguration.get(getContext()).getScaledTouchSlop();
         boolean three;
+        final FullscreenGesture pair=new FullscreenGesture();
         float startY,startX;
-        float center(MotionEvent e,boolean vertical){
+        static float center(MotionEvent e,boolean vertical){
             float sum=0;
             for(int i=0;i<3;i++)sum+=vertical?e.getY(i):e.getX(i);
             return sum/3;
@@ -87,6 +88,10 @@ final class InputDeck extends LinearLayout {
             hand=c.getDrawable(((Main)c).drawableId("hand_draw")).mutate();
             hand.setAlpha(110);
             hintGlow.setShader(new RadialGradient(0, 0, dp(23), 0xe6ffffff, 0x00ffffff, Shader.TileMode.CLAMP));
+        }
+        @Override protected void onSizeChanged(int w,int h,int oldW,int oldH){
+            super.onSizeChanged(w,h,oldW,oldH);
+            if(!overlay&&w>0&&h>0)((Main)getContext()).fullscreen.rememberPad(w,h);
         }
         void emit(String phase,double dx,double dy){if(phase.equals("move")||phase.equals("dragMove")){float gain=((Main)getContext()).getPreferences(0).getInt("pointerGain",55)/100f;dx*=gain;dy*=gain;}out.send("padRelative",phase,dx,dy);}
         void end(){three=false;removeCallbacks(arm);removeCallbacks(keepAlive);if(held)emit("dragUp",0,0);held=false;down=false;invalidate();}
@@ -119,17 +124,36 @@ final class InputDeck extends LinearLayout {
                 }
                 float dy = center(e, true) - startY;
                 float dx = center(e, false) - startX;
-                if (Math.abs(dy) >= dp(24) && Math.abs(dy) > Math.abs(dx)) {
-                    if (windows) out.send("manualKey", dy < 0 ? "Win|Tab" : "Win|d");
-                    else out.send("spaceSwipe", dy < 0 ? "↑" : "↓");
+                String direction=DesktopSwipe.direction(dx,dy,dp(24));
+                if(!direction.isEmpty()){
+                    if(windows)out.send("manualKey",DesktopSwipe.windowsKey(direction));
+                    else out.send("spaceSwipe",direction);
                     end();
-                } else if (lifting) end();
+                }else if(lifting)end();
                 return true;
             }
             if(action==MotionEvent.ACTION_POINTER_DOWN&&!held&&e.getPointerCount()==3){
+                if(overlay&&pair.zooming()){end();return true;}
                 removeCallbacks(arm);three=true;startY=center(e,true);startX=center(e,false);return true;
             }
-            if(action==MotionEvent.ACTION_POINTER_DOWN){if(e.getPointerCount()>2){end();return true;}multi=true;removeCallbacks(arm);lastX=e.getX(1);lastY=e.getY(1);invalidate();return true;}
+            if(action==MotionEvent.ACTION_POINTER_DOWN){if(e.getPointerCount()>2){end();return true;}multi=true;removeCallbacks(arm);
+                if(overlay)pair.begin(e.getX(0),e.getY(0),e.getX(1),e.getY(1));
+                lastX=e.getX(1);lastY=e.getY(1);invalidate();return true;}
+            if(overlay&&multi&&!held&&e.getPointerCount()==2&&
+                    (action==MotionEvent.ACTION_MOVE||action==MotionEvent.ACTION_POINTER_UP)){
+                FullscreenGesture.Mode mode=pair.move(e.getX(0),e.getY(0),e.getX(1),e.getY(1),slop);
+                if(mode!=FullscreenGesture.Mode.WAIT){
+                    moved=true;
+                    if(mode==FullscreenGesture.Mode.ZOOM){
+                        ((Main)getContext()).display.panZoom(pair.fromX,pair.fromY,pair.toX,pair.toY,pair.ratio);
+                    }else{
+                        float density=getResources().getDisplayMetrics().density;
+                        if(pair.toX!=pair.fromX||pair.toY!=pair.fromY)
+                            emit("wheel",(pair.toX-pair.fromX)/density,(pair.toY-pair.fromY)/density);
+                    }
+                }
+                return true;
+            }
             if(action==MotionEvent.ACTION_POINTER_UP && held){end();return true;}
             if(action==MotionEvent.ACTION_MOVE){if(multi&&e.getPointerCount()<2)return true;
                 int i=multi?1:0;x=e.getX(i);y=e.getY(i);float dx=x-lastX,dy=y-lastY;

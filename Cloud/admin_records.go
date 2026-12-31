@@ -82,11 +82,22 @@ func consoleRecordFor(kind string, key, raw []byte) (consoleRecord, error) {
 
 // Facet counts cover all states matching the search, plan and source before pagination. Apple prices
 // are thousandths of the transaction currency, not developer proceeds.
+type amountDay struct {
+	Date       string
+	CNYCents   *int64
+	PaidOrders int
+	RateDate   string `json:",omitempty"`
+	RateSource string `json:",omitempty"`
+	Gross      map[string]int64
+}
+
 type transactionSummary struct {
-	CNYCents                         *int64 `json:",omitempty"`
-	RateSource                       string `json:",omitempty"`
-	RateDate                         string `json:",omitempty"`
-	MissingCurrency                  bool   `json:",omitempty"`
+	Trend                            []amountDay `json:",omitempty"`
+	Undated                          int         `json:",omitempty"`
+	CNYCents                         *int64      `json:",omitempty"`
+	RateSource                       string      `json:",omitempty"`
+	RateDate                         string      `json:",omitempty"`
+	MissingCurrency                  bool        `json:",omitempty"`
 	Plans                            map[string]int
 	Positive, Zero, Unknown, Revoked int
 	Amounts                          map[string]int64
@@ -161,9 +172,27 @@ func (g *gateway) records(w http.ResponseWriter, r *http.Request) {
 		source = "orders"
 	}
 	if kind == "transactions" && ((source != "all" && source != "orders" && source != "android" && source != "store" && source != "gift") ||
-		(plan != "" && plan != "安卓时长会员" && !storeProduct(plan)) || (order != "" && order != "purchase" && order != "signed" && order != "priceAsc" && order != "priceDesc")) {
+		(plan != "" && plan != "安卓时长会员" && !storeProduct(plan)) || (order != "" && order != "purchase" && order != "purchaseAsc" && order != "signed" && order != "priceAsc" && order != "priceDesc")) {
 		http.Error(w, "无效交易筛选", 400)
 		return
+	}
+	var from, to time.Time
+	if kind == "transactions" && (params.Has("start") || params.Has("end")) {
+		span, end, ok := reportWindow(w, r)
+		if !ok {
+			return
+		}
+		from = end.AddDate(0, 0, 1-span).Add(-8 * time.Hour)
+		to = end.Add(16 * time.Hour)
+	}
+	calendar := numbered && owner == "" && params.Get("calendar") == "1"
+	byDay := map[string]*transactionSummary{}
+	addDay := func(row consoleRecord) {
+		date := bizDate(*row.At).Format(time.DateOnly)
+		if byDay[date] == nil {
+			byDay[date] = &transactionSummary{Amounts: map[string]int64{}, Plans: map[string]int{}}
+		}
+		byDay[date].add(row)
 	}
 	rows := make([]consoleRecord, 0, size)
 	next := ""
@@ -185,9 +214,24 @@ func (g *gateway) records(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if (source == "all" || source == "orders" && row.Source != "gift" || row.Source == source) && (plan == "" || row.Description == plan) {
+				outside := !from.IsZero() && (row.At == nil || row.At.Before(from) || !row.At.Before(to))
+				// Keep unselected dates visible without including them in the selected totals.
+				if outside && calendar && row.At != nil && row.State != "revoked" && row.Price != nil && *row.Price > 0 && (state == "" || state == row.State || state == "positive") {
+					addDay(row)
+				}
+				if outside {
+					return
+				}
 				category := summary.add(row)
 				if state != "" && state != row.State && state != category {
 					return
+				}
+				if numbered && owner == "" && category == "positive" {
+					if row.At == nil {
+						summary.Undated++
+					} else {
+						addDay(row)
+					}
 				}
 				rows = append(rows, row)
 			}
@@ -270,6 +314,9 @@ func (g *gateway) records(w http.ResponseWriter, r *http.Request) {
 				return a.At != nil
 			}
 			if !a.At.Equal(*b.At) {
+				if order == "purchaseAsc" {
+					return a.At.Before(*b.At)
+				}
 				return a.At.After(*b.At)
 			}
 			return a.ID > b.ID
@@ -295,7 +342,17 @@ func (g *gateway) records(w http.ResponseWriter, r *http.Request) {
 	if numbered {
 		result := map[string]any{"rows": rows, "total": total, "page": page, "pageSize": size}
 		if kind == "transactions" {
-			summary.convertAvailable(g.fx.Load(), g.fxBackup.Load(), time.Now())
+			primary, backup, now := g.fx.Load(), g.fxBackup.Load(), time.Now()
+			summary.convertAvailable(primary, backup, now)
+			for date, daily := range byDay {
+				if summary.RateSource == "ExchangeRate-API" {
+					daily.convertAvailable(nil, backup, now)
+				} else {
+					daily.convertAvailable(primary, backup, now)
+				}
+				summary.Trend = append(summary.Trend, amountDay{Date: date, CNYCents: daily.CNYCents, PaidOrders: daily.Positive, RateDate: daily.RateDate, RateSource: daily.RateSource, Gross: daily.Amounts})
+			}
+			sort.Slice(summary.Trend, func(i, j int) bool { return summary.Trend[i].Date < summary.Trend[j].Date })
 			result["summary"] = summary
 		}
 		respond(w, result)

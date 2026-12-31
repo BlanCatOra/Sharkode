@@ -98,10 +98,10 @@ func TestOpeningRefreshBounded(t *testing.T) {
 	if host.TakeVideoRefresh() || viewer.vid.openingRead.Load() != 0 {
 		t.Fatal("unsolicited feedback")
 	}
-	for i, wait := range []int{660, 640, 900} {
+	for i, wait := range []int{660, 640, 750, 500} {
 		got, err := viewer.ReadVideo(wait)
-		want := int64(min(i+1, 2))
-		if err != nil || len(got) != 1 || got[0] != 0 || host.TakeVideoRefresh() != (i < 2) || viewer.wire.refreshCount.Load() != want {
+		want := int64(min(i+1, 3))
+		if err != nil || len(got) != 1 || got[0] != 0 || host.TakeVideoRefresh() != (i < 3) || viewer.wire.refreshCount.Load() != want {
 			t.Fatal("unanswered feedback", i, err, viewer.VideoDiagnostics())
 		}
 		if viewer.FirstPacketAge() != -1 || viewer.wire.ssrc.Load() != 0 || !viewer.Ready(50) {
@@ -133,5 +133,113 @@ func TestOpeningRefreshCloseAndExpiry(t *testing.T) {
 	viewer.Close()
 	if viewer.openingDeadline(now.Add(750*time.Millisecond)) != 0 || viewer.wire.refreshCount.Load() != 0 || host.TakeVideoRefresh() {
 		t.Fatal("requested video after close or timeout")
+	}
+}
+
+// ICE and the data channel fit, but a tunnel silently drops large SRTP
+// datagrams. Never change the test path or the encoded frame during recovery.
+func TestOpeningSmallDatagramPath(t *testing.T) {
+	host, viewer, n := openingPair(t)
+	n.limitVideo.Store(1000)
+	idr := binary.BigEndian.AppendUint32(nil, 5001)
+	idr = append(idr, 0x65)
+	idr = append(idr, bytes.Repeat([]byte{0xB1}, 5000)...)
+	start := time.Now()
+	for i := 1; i <= 5; i++ {
+		if err := host.WriteVideo([]byte{byte(i)}, idr, int64(3000*i)); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			got, err := viewer.ReadVideoTimed(60)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) > 1 {
+				if n.dropped.Load() == 0 || len(got) != 21+len(idr) || got[20] != byte(i) || !bytes.Equal(got[21:], idr) {
+					t.Fatal("incorrect recovery", i, len(got))
+				}
+				t.Log("clean frame", i, "after", time.Since(start))
+				lost := n.dropped.Load()
+				for seq := 10; seq < 42; seq++ {
+					if err := host.WriteVideo([]byte{byte(seq)}, idr, int64(3000*seq)); err != nil {
+						t.Fatal(err)
+					}
+					frame, err := viewer.ReadVideo(500)
+					if err != nil || len(frame) != 5+len(idr) || frame[4] != byte(seq) || !bytes.Equal(frame[5:], idr) {
+						t.Fatal("lost follow-up", seq, err)
+					}
+				}
+				if n.dropped.Load() != lost {
+					t.Fatal("continued oversized traffic")
+				}
+				return
+			}
+			if time.Since(start) > 3*time.Second {
+				t.Fatal("no usable picture", i)
+			}
+			if host.TakeVideoRefresh() {
+				break
+			}
+		}
+	}
+	t.Fatal("exhausted recovery")
+}
+
+func TestDatagramHysteresis(t *testing.T) {
+	var d datagramRecovery
+	now := time.Now()
+	for _, x := range []int{0, 1, 40, 170, 4000} {
+		d.feedback(now.Add(time.Duration(x) * time.Millisecond))
+		if d.payloadSize(now.Add(time.Duration(x)*time.Millisecond)) != 1140 {
+			t.Fatal("isolated feedback", x)
+		}
+	}
+	now = now.Add(4500 * time.Millisecond)
+	d.feedback(now)
+	for _, hold := range []time.Duration{15 * time.Second, time.Minute, 4 * time.Minute, 5 * time.Minute, 5 * time.Minute} {
+		d.feedback(now.Add(time.Second))
+		if d.payloadSize(now.Add(hold-time.Millisecond)) != 900 || d.payloadSize(now.Add(hold)) != 1140 {
+			t.Fatal("recovery", hold)
+		}
+		now = now.Add(hold + time.Second)
+		d.feedback(now)
+	}
+	now = now.Add(6 * time.Minute)
+	d.feedback(now)
+	if d.payloadSize(now) != 1140 {
+		t.Fatal("stale feedback")
+	}
+}
+
+func TestFragmentDoesNotCancelOpeningRepair(t *testing.T) {
+	_, v, _ := openingPair(t)
+	start := time.Now()
+	v.openingDeadline(start)
+	stamp := start.Add(480*time.Millisecond).Sub(v.wire.origin).Microseconds() + 1
+	v.wire.packet.Store(stamp)
+	v.wire.lastPacket.Store(stamp)
+	if d := v.openingDeadline(start.Add(500 * time.Millisecond)); d != 160*time.Millisecond || v.wire.refreshCount.Load() != 0 {
+		t.Fatal("interrupted active picture", d)
+	}
+	v.openingDeadline(start.Add(670 * time.Millisecond))
+	if v.wire.refreshCount.Load() != 1 {
+		t.Fatal("no repair after partial picture")
+	}
+
+}
+func TestThirdOpeningRecovery(t *testing.T) {
+	host, v, _ := openingPair(t)
+	for _, ms := range []int{650, 620, 680} {
+		if _, err := v.ReadVideo(ms); err != nil || !host.TakeVideoRefresh() {
+			t.Fatal("missing recovery", err, v.VideoDiagnostics())
+		}
+	}
+	idr := []byte{0, 0, 0, 3, 0x65, 1, 2}
+	if err := host.WriteVideo([]byte{9}, idr, 3000); err != nil {
+		t.Fatal(err)
+	}
+	got, err := v.ReadVideo(500)
+	if err != nil || len(got) < 5 || !bytes.Equal(got[5:], idr) {
+		t.Fatal("failed recovery", err, got)
 	}
 }

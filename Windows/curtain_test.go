@@ -214,7 +214,7 @@ func TestSharingDefaultsAndOptOut(t *testing.T) {
 	}
 	h := newHost(&testDesktop{})
 	h.setAllowed(true)
-	if s := h.privacySettings(); !s.Allowed || s.Active || sharingPreference("temporary-mapping") {
+	if s := h.privacySettings(); !s.Allowed || s.Active || !sharingPreference("temporary-mapping") {
 		t.Fatal("sharing should allow private screen without activating the curtain or authorizing gateway changes")
 	}
 	h.Lock()

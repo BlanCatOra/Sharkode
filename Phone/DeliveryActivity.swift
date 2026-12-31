@@ -1,6 +1,7 @@
 import ActivityKit
 import UserNotifications
 import Foundation
+import Combine
 
 @MainActor enum DeliveryActivity {
     static func show(language: String, computer: String, window: String, issue:(String)->Void) async {
@@ -17,18 +18,119 @@ import Foundation
     }
 }
 
-// Keep only server-confirmed watches. A command receipt has its own short
-// lifetime and must never end the longer-lived watch activity.
-@MainActor enum WatchIsland {
-    private struct Item:Codable, Equatable {
-        let device, task, source:String
+// This is also the on-device keychain format. Older versions only saved
+// device, task and source. Window titles stay on this phone.
+struct WatchedWindow: Codable, Equatable, Identifiable, Sendable {
+    let device, task, source: String
+    var title: String?
+    var id: String { device + "/" + task }
+
+    init(device: String, task: String, source: String, title: String? = nil) {
+        self.device=device
+        self.task=task
+        self.source=String(source.prefix(40))
+        let text=(title ?? "").replacingOccurrences(of:"Sharkode [a-f0-9]{32}",with:"",options:.regularExpression)
+            .trimmingCharacters(in:.whitespacesAndNewlines)
+        self.title=text.isEmpty || text == source ? nil : String(text.prefix(120))
     }
-    private static var owner:String?
-    private static var entries:[Item]=[]
+}
+
+@MainActor final class WatchDirectory: ObservableObject {
+    @Published private(set) var items: [WatchedWindow]=[]
+    @Published private(set) var removing=Set<String>()
+    enum Problem: String {
+        case cancellation="未能取消的窗口已保留，可再次点击取消关注。"
+        case offline="暂时无法核对关注状态，正在显示本机记录。"
+    }
+    @Published private(set) var problem: Problem?
+    private(set) var owner: String?
+    private(set) var revision=0
+    private var session=UUID()
+    private var checking=UUID()
+
+    func load(_ account:String?, _ saved:[WatchedWindow]) {
+        session=UUID()
+        checking=UUID()
+        removing=[]
+        problem=nil
+        owner=account
+        var seen=Set<String>()
+        items=saved.filter {seen.insert($0.id).inserted}
+        revision += 1
+    }
+
+    @discardableResult func record(_ item:WatchedWindow,active:Bool)->Bool {
+        var next=items
+        if let i=next.firstIndex(where:{$0.id==item.id}) {
+            if active {
+                var updated=item
+                if updated.title==nil {updated.title=next[i].title}
+                if updated==next[i] {return false}
+                next[i]=updated
+            } else {next.remove(at:i)}
+        } else if active {next.append(item)}
+        else {return false}
+        replace(next)
+        return true
+    }
+
+    func replace(_ next:[WatchedWindow]) {
+        guard items != next else{return}
+        revision += 1
+        items=next
+        if next.isEmpty {problem=nil}
+    }
+
+    // Both calls use the original task handle, never a current window index.
+    // Keep failed rows so an offline phone can retry without losing the handle.
+    typealias Request = @Sendable (WatchedWindow, String) async throws -> Data
+    func update(_ selection:[WatchedWindow], cancel:Bool, report:Bool, request:@escaping Request) async -> Bool {
+        guard removing.isEmpty else{return false}
+        let targets=selection.filter{items.contains($0)}
+        let run=UUID(), login=session, start=revision
+        checking=run
+        guard !targets.isEmpty else{return false}
+        if cancel {removing=Set(targets.map(\.id))}
+        if report {problem=nil}
+        defer {if cancel && session==login {removing=[]}}
+        var gone=Set<String>(), failed=false
+        await withTaskGroup(of:(String,Bool?).self) { group in
+            func submit(_ item:WatchedWindow) {
+                group.addTask {
+                    do {
+                        try Task.checkCancellation()
+                        let data=try await request(item,cancel ? "cancel":"status")
+                        if cancel {return (item.id,false)}
+                        return (item.id,try JSONDecoder().decode([String:Bool].self,from:data)["active"])
+                    } catch {return (item.id,nil)}
+                }
+            }
+            var pending=targets.makeIterator()
+            for _ in 0..<4 {if let item=pending.next() {submit(item)}}
+            for await (id,active) in group {
+                guard session==login, checking==run, !Task.isCancelled else {group.cancelAll();break}
+                if active==false {gone.insert(id)}
+                if active==nil {failed=true}
+                if let item=pending.next() {submit(item)}
+            }
+        }
+        guard session==login, checking==run, !Task.isCancelled, cancel || revision==start else{return false}
+        if report && failed {problem=cancel ? .cancellation : .offline}
+        let before=items
+        replace(items.filter{!gone.contains($0.id)})
+        return items != before
+    }
+}
+
+// A command receipt has its own lifetime and must survive clearing watches.
+@MainActor enum WatchIsland {
+    private typealias Item=WatchedWindow
+    static let directory=WatchDirectory()
+    private static var owner:String? {directory.owner}
+    private static var entries:[Item] {directory.items}
     private static var names:[String:String]=[:]
     private static var language=""
     private static var enabled=false
-    private static var revision=0
     private static var rendering:Task<Void,Never>?
     private static var tokenObserver:Task<Void,Never>?
     private static var registration:Task<Void,Never>?
@@ -105,21 +207,40 @@ import Foundation
               let activity=Activity<StationActivity>.activities.first(where:{$0.content.state.watchedCount != nil && $0.activityState == .active}) else{return}
         var state=activity.content.state
         guard state.eventID != id else{return}
+        let now = Int(Date().timeIntervalSince1970)
+        let attention = ["approval","input_required"]
+        if let previous = state.eventTask, previous != item.id,
+           entries.contains(where: { $0.id == previous }),
+           attention.contains(state.eventKind ?? ""), !attention.contains(kind),
+           (state.eventAt ?? 0) > now - 900 { return }
+        state.eventTask = item.id
+        state.eventAt = now
         state.eventKind=kind
         state.eventID=id
         state.eventSource=source.isEmpty ? item.source : source
         await activity.update(ActivityContent(state:state,staleDate:nil))
     }
 
-    static func record(_ account:String,_ device:String,_ task:String,_ source:String,_ active:Bool) {
+    static func record(_ account:String,_ device:String,_ task:String,_ target:WindowTarget?,_ active:Bool) {
         guard account==owner else{return}
-        let item=Item(device:device,task:task,source:String(source.prefix(40)))
-        var next=entries.filter{$0.device != device || $0.task != task}
-        if active {next.append(item)}
-        guard entries != next else{if active {render()};return}
-        entries=next
-        save()
-        render()
+        let item=Item(device:device,task:task,source:target?.app ?? "",title:target?.title)
+        if directory.record(item,active:active) {save();render()}
+        else if active {render()}
+    }
+
+    static func reconcile(_ account:String, cancel:[WatchedWindow]?=nil, report:Bool=true) async {
+        guard account==owner,let user=accountSession else{return}
+        let changed=await directory.update(cancel ?? entries,cancel:cancel != nil,report:report) { item, op in
+            try await user.post("watch/"+item.id+"/"+op,data:Data("{}".utf8),timeout:6)
+        }
+        guard owner==account,!Task.isCancelled else{return}
+        if changed {save()}
+        // Rebuild from the same list even if a late push restored an obsolete
+        // count or an activity outlived the last saved entry.
+        if changed || report {
+            render()
+            await rendering?.value
+        }
     }
 
     private static func save() {
@@ -134,18 +255,17 @@ import Foundation
         }
         #endif
         if account != owner {
-            owner=account
-            entries=account.flatMap{SecureStore.read([Item].self,"island/"+$0)} ?? []
+            directory.load(account,account.flatMap{SecureStore.read([Item].self,"island/"+$0)} ?? [])
         }
         accountSession=model.account
         self.enabled=enabled
         self.language=language
         names=[:]
         for pc in model.computers {names[pc.id.lowercased()]=pc.displayName}
-        entries.removeAll{names[$0.device]==nil}
+        directory.replace(entries.filter{names[$0.device] != nil})
         save()
         render()
-        guard enabled,let user=model.account else{return}
+        guard enabled,let account,model.account != nil else{return}
         // An alert can arrive while the system throttles the separate live
         // update. Recover only notifications for a currently watched task.
         let delivered=await UNUserNotificationCenter.current().deliveredNotifications()
@@ -162,27 +282,13 @@ import Foundation
             }
         }
         while !Task.isCancelled {
-            let start=revision
-            var inactive:[Item]=[]
-            for item in entries {
-                guard !Task.isCancelled,owner==account,start==revision else{break}
-                if let data=try? await user.post("watch/"+item.device+"/"+item.task+"/status",data:Data("{}".utf8)),
-                   let flags=try? JSONDecoder().decode([String:Bool].self,from:data),flags["active"]==false {
-                    inactive.append(item)
-                }
-            }
-            guard !Task.isCancelled,owner==account else{return}
-            if start==revision && !inactive.isEmpty {
-                entries.removeAll{inactive.contains($0)}
-                save()
-                render()
-            }
+            guard owner==account else{return}
+            await reconcile(account,report:false)
             do {try await Task.sleep(for:.seconds(90))} catch {return}
         }
     }
 
     private static func render() {
-        revision += 1
         rendering?.cancel()
         registration?.cancel()
         tokenObserver?.cancel()
@@ -200,12 +306,13 @@ import Foundation
                 if let name=names[item.device],!devices.contains(name) {devices.append(name)}
             }
             let previous=current?.content.state
-            let keepEvent=previous?.watchedCount==entries.count && previous?.eventID != nil
+            let keepEvent=previous?.watchedCount==entries.count && previous?.eventID != nil && (previous?.eventTask == nil || entries.contains { $0.id == previous?.eventTask })
             let state=StationActivity.ContentState(delivered:previous?.delivered ?? Date(),
                 watchedCount:entries.count,sources:apps.prefix(3).joined(separator:" · "),
                 devices:String(devices.joined(separator:" · ").prefix(64)), polished:previous?.polished,
                 eventKind:keepEvent ? previous?.eventKind : nil,eventID:keepEvent ? previous?.eventID : nil,
-                eventSource:keepEvent ? previous?.eventSource : nil)
+                eventSource:keepEvent ? previous?.eventSource : nil,
+                eventTask:keepEvent ? previous?.eventTask : nil,eventAt:keepEvent ? previous?.eventAt : nil)
             let content=ActivityContent(state:state,staleDate:nil)
             if let current {
                 if current.content.state != state {await current.update(content)}

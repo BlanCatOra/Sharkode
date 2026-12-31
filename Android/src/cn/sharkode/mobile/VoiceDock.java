@@ -12,7 +12,7 @@ final class VoiceDock {
     final Main app;
     private TextView talk;
     private TranscriptBalloon transcript;
-    private String draft="", slot="";
+    private String draft="", slot="", partial="";
     private JSONObject pending;
     private boolean sending, cancelOnRelease;
     private float startY;
@@ -43,11 +43,19 @@ final class VoiceDock {
         LinearLayout actions=app.row(parent);actions.setTransitionName("voice.actions");
         int inset=draft.isEmpty()?app.dp(7):0;actions.setPadding(inset,app.dp(7),inset,app.dp(8));
         talk=pill(actions,"按住说话",0,1);talk.setTransitionName("voice.talk");
-        talk.setOnClickListener(v->{if(recorder==null)start();else if(holding)release();});
-        talk.setOnTouchListener((v,e)->{
+        bindMic(talk);
+        if(!draft.isEmpty()){
+            actions.addView(new View(app),app.dp(12),1);
+            TextView send=pill(actions,sending?"发送中":"发送",84,0);
+            send.setTransitionName("voice.send");send.setEnabled(!sending);send.setOnClickListener(v->send());
+        }
+    }
+    void bindMic(View mic){
+        mic.setOnClickListener(v->{if(recorder==null)start(mic);else if(holding)release();});
+        mic.setOnTouchListener((v,e)->{
             switch(e.getActionMasked()){
                 case MotionEvent.ACTION_DOWN:
-                    if(recorder==null){startY=e.getRawY();start();}
+                    if(recorder==null){startY=e.getRawY();start(mic);}
                     return true;
                 case MotionEvent.ACTION_MOVE:
                 case MotionEvent.ACTION_UP:
@@ -56,7 +64,7 @@ final class VoiceDock {
                     if(cancel!=cancelOnRelease){
                         cancelOnRelease=cancel;
                         feedback(cancel);
-                        app.haptic(talk,HapticFeedbackConstants.CLOCK_TICK);
+                        app.haptic(mic,HapticFeedbackConstants.CLOCK_TICK);
                     }
                     if(e.getActionMasked()==MotionEvent.ACTION_UP)release();
                     return true;
@@ -66,11 +74,13 @@ final class VoiceDock {
             }
             return true;
         });
-        if(!draft.isEmpty()){
-            actions.addView(new View(app),app.dp(12),1);
-            TextView send=pill(actions,sending?"发送中":"发送",84,0);
-            send.setTransitionName("voice.send");send.setEnabled(!sending);send.setOnClickListener(v->send());
-        }
+    }
+    String preview(){return recording()?partial:draft;}
+    String hint(){return !holding?"正在转写…":cancelOnRelease?"松开取消":"正在听… · 上滑取消";}
+    boolean sending(){return sending;}
+    private void refresh(){
+        if(app.fullscreen.active())app.fullscreen.voiceChanged();
+        else app.dock();
     }
     private TextView pill(LinearLayout row,String title,int width,int weight){
         TextView v=weight>0?new TalkButton():app.text(title,20);v.setText(title);v.setTextSize(20);v.setIncludeFontPadding(false);v.setGravity(Gravity.CENTER);v.setTypeface(null,Typeface.BOLD);v.setTextColor(-1);
@@ -104,6 +114,7 @@ final class VoiceDock {
     boolean recording(){return holding||recorder!=null;}
     float level(){return recorder==null?0:recorder.level;}
     private void feedback(boolean cancel){
+        if(app.fullscreen.active()){app.fullscreen.voiceChanged();return;}
         talk.setText(cancel?"松开取消":"上滑松开取消");
         talk.setBackgroundTintList(android.content.res.ColorStateList.valueOf(cancel?0xffc03938:0xff292931));
         float scale=cancel?.94f:.97f;
@@ -112,6 +123,7 @@ final class VoiceDock {
     }
     private void idle(){
         holding=false;cancelOnRelease=false;
+        if(app.fullscreen.active()){app.fullscreen.voiceChanged();return;}
         if(talk==null)return;
         talk.setText("按住说话");talk.setBackgroundTintList(null);
         talk.animate().scaleX(1f).scaleY(1f).setDuration(150).start();
@@ -120,7 +132,7 @@ final class VoiceDock {
     private void release(){
         if(cancelOnRelease){cancelRecording();return;}
         holding=false;app.stage.recording(false);recorder.finish();
-        talk.setText("正在转写…");
+        if(app.fullscreen.active())app.fullscreen.voiceChanged();else talk.setText("正在转写…");
     }
     void cancelRecording(){
         if(app.stage!=null)app.stage.recording(false);
@@ -128,52 +140,58 @@ final class VoiceDock {
         // Never remove the active touch target while ViewGroup is dispatching UP or CANCEL.
         if(recorder!=null){recorder.cancel();recorder=null;idle();}
     }
-    private void start(){
-        if(sending||recorder!=null||!app.allowVoice())return;
+    private void start(View mic){
+        if(sending||recorder!=null||!slot.equals(slot())||!app.allowVoice())return;
+        app.speaker.stop();
         String original=draft,owner=slot;long id=++capture;
         recorder=new LiveVoice((text,done,error)->{
             if(capture!=id||!owner.equals(slot()))return;
             if(error){app.note(text);}
-            else if(!text.isEmpty()){transcript.show(original.isEmpty()?text:original+" "+text,false);}
+            else if(!text.isEmpty()){
+                partial=original.isEmpty()?text:original+" "+text;
+                if(app.fullscreen.active())app.fullscreen.voiceChanged();
+                else transcript.show(partial,false);
+            }
             if(done){
                 app.stage.recording(false);recorder=null;holding=false;
                 if(!error)animateActions();
-                if(!error&&!text.isEmpty()){draft=original.isEmpty()?text:original+" "+text;pending=null;save();}
-                app.dock();
+                if(!error&&!text.isEmpty()){draft=partial;pending=null;save();}
+                refresh();
             }
         });
-        holding=true;cancelOnRelease=false;feedback(false);app.haptic(talk,HapticFeedbackConstants.LONG_PRESS);
-        transcript.show(original.isEmpty()?"正在听…":original,false);
+        partial=original;holding=true;cancelOnRelease=false;feedback(false);app.haptic(mic,HapticFeedbackConstants.LONG_PRESS);
+        if(!app.fullscreen.active())transcript.show(original.isEmpty()?"正在听…":original,false);
         recorder.start(app.host.voiceToken());
     }
     void use(String text){
-        restore();if(sending)return;cancelRecording();draft=text;pending=null;save();app.keyboard=false;app.dock();
+        restore();if(sending)return;cancelRecording();draft=text;pending=null;save();app.keyboard=false;refresh();
     }
     private void animateActions(){
-        if(app.keyboard||!app.getPreferences(0).getBoolean("sendMotion",true)||!android.animation.ValueAnimator.areAnimatorsEnabled()||!app.lower.isLaidOut())return;
+        if(app.fullscreen.active()||app.keyboard||!app.getPreferences(0).getBoolean("sendMotion",true)||!android.animation.ValueAnimator.areAnimatorsEnabled()||!app.lower.isLaidOut())return;
         android.transition.TransitionSet transition=new android.transition.TransitionSet();
         transition.addTransition(new android.transition.ChangeBounds()).addTransition(new android.transition.Fade());
         transition.setDuration(380);transition.setInterpolator(new android.view.animation.PathInterpolator(.2f,.82f,.26f,1));
         android.transition.TransitionManager.beginDelayedTransition(app.lower,transition);
     }
-    private void discard(){
-        if(sending||recorder!=null||draft.isEmpty())return;
+    void discard(){
+        if(sending||recorder!=null||draft.isEmpty()||!slot.equals(slot()))return;
         try{
             SentHistory.append(app,app.email,UUID.randomUUID().toString(),draft,app.computer,app.targetName()+" · 已清除");
             Session.save(app,slot,Main.obj("text",""));
         }catch(Exception e){app.temporaryNote("未能存档，已保留草稿");return;}
-        draft="";pending=null;animateActions();app.dock();app.temporaryNote("草稿已清除，可在发送记录找回");
+        draft="";pending=null;animateActions();refresh();app.temporaryNote("草稿已清除，可在发送记录找回");
     }
-    private void edit(){
+    void edit(){
         if(sending||recorder!=null)return;
         StationSheet sheet=new StationSheet(app,"编辑指令");
         EditText input=app.field(sheet.body,"输入指令",android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         input.setText(draft);input.setSelection(input.length());
-        sheet.commit("完成",()->{String edited=input.getText().toString().trim();if(!edited.equals(draft)){animateActions();draft=edited;pending=null;save();app.dock();}});
+        String owner=slot;
+        sheet.commit("完成",()->{if(!owner.equals(slot)||!owner.equals(slot())||sending||recording())return;String edited=input.getText().toString().trim();if(!edited.equals(draft)){animateActions();draft=edited;pending=null;save();refresh();}});
         sheet.show();
     }
-    private void send(){
-        if(sending||draft.isEmpty())return;
+    void send(){
+        if(sending||recording()||draft.isEmpty()||!slot.equals(slot()))return;
         if(draft.getBytes(StandardCharsets.UTF_8).length>12000){app.note("指令过长，请编辑后再发送");return;}
         if(app.frame.isEmpty()||app.paused||!app.inputEnabled){app.note("请等待电脑可接收输入后再发送");return;}
         HostClient destination=app.host;String owner=slot,body=draft,account=app.email,computer=app.computer,window=app.targetName();
@@ -182,7 +200,7 @@ final class VoiceDock {
                 pending=Main.obj("id",UUID.randomUUID().toString(),"instance",app.instance,"frame",app.frame,
                     "gesture",Main.obj("type",Main.obj("_0",draft,"_1",true)));
             if(!save())return;
-            JSONObject action=pending; sending=true;app.dock();
+            JSONObject action=pending; sending=true;refresh();
             app.network.execute(()->{
                 Exception error=null;
                 try{destination.handle("remote",Main.obj("control",Main.obj("_0",action)));}
@@ -200,7 +218,7 @@ final class VoiceDock {
                             if(current){draft=stored.optString("text",body);pending=stored.optJSONObject("pending");}
                         }
                     }catch(Exception e){if(current)app.note("无法保存指令回执");}
-                    if(current){sending=false;if(failure==null)animateActions();app.dock();if(failure!=null)app.note(failure instanceof HostClient.Rejected?failure.getMessage():"未收到电脑确认。草稿已保留，请先查看原窗口。");}
+                    if(current){sending=false;if(failure==null)animateActions();refresh();if(failure!=null)app.note(failure instanceof HostClient.Rejected?failure.getMessage():"未收到电脑确认。草稿已保留，请先查看原窗口。");}
                 });
             });
         }catch(Exception e){sending=false;app.note("无法准备发送，请重试");}

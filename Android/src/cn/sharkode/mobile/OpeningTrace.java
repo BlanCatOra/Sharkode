@@ -96,6 +96,7 @@ final class OpeningTrace {
         if(interaction>=0&&now-interaction>500)mark("freeze");
         interaction=-1;
     }
+    volatile boolean viaNode;
     synchronized void output(long pts,boolean rendered){
         if(closed)return;
         boolean direct=pts>=directStart;
@@ -103,10 +104,10 @@ final class OpeningTrace {
         if(!rendered)return;
         long now=SystemClock.elapsedRealtime();
         settleInteraction(now);
-        String event=direct?"visible":"relayVisible";
+        String event=direct?(viaNode?"privateVisible":"visible"):"relayVisible";
         if(seen.contains(event))return;
         mark(event);
-        if(shown<0){shown=now;app.main.removeCallbacks(expire);app.main.postDelayed(expire,30000);}
+        if(shown<0){shown=now;mark("outcome");app.main.removeCallbacks(expire);app.main.postDelayed(expire,30000);}
         flush();
     }
     private synchronized void expire(){
@@ -122,8 +123,9 @@ final class OpeningTrace {
         if(closed)return;
         settleInteraction(SystemClock.elapsedRealtime());
         app.main.removeCallbacks(expire);
-        if(shown<0&&!seen.contains("timeout")&&!seen.contains("denied"))mark("cancel");
-        if(shown<0&&seen.contains("frame"))mark("renderUnknown");
+        if(shown<0&&!seen.contains("timeout")&&!seen.contains("denied")&&!seen.contains("decodeError")&&!seen.contains("captureError"))mark("cancel");
+        if(shown<0&&seen.contains("frame")&&!seen.contains("decodeError")&&!seen.contains("captureError")&&!seen.contains("denied"))mark("renderUnknown");
+        if(shown<0)mark("outcome");
         if(Build.VERSION.SDK_INT>=29)try{
             if(app.getSystemService(PowerManager.class).getCurrentThermalStatus()>=PowerManager.THERMAL_STATUS_SEVERE)mark("thermal");
         }catch(RuntimeException ignored){}

@@ -14,6 +14,7 @@ import (
 // Single user selection, with one or more ICE attempts. Out-of-order reports
 // are idempotent. Daily first-opening hashes are pruned alongside the existing probe keys.
 type openingReport struct {
+	device                                  string
 	OS, Host, Network, Quality, Kind, Event string
 	Build, Desktop, Attempt, Ms             int
 	Warm                                    bool
@@ -23,14 +24,14 @@ type openingPoint struct {
 	Ms, Attempt int
 }
 type openingState struct {
-	day, group string
-	expires    time.Time
-	seen       map[string]bool
-	shown      int
-	freezes    int
+	day, group, slot string
+	expires          time.Time
+	seen             map[string]bool
+	shown            int
+	freezes          int
 }
 
-var openingPhases = []string{"start", "attempt", "signal", "pair", "channel", "packet", "frame", "decode", "visible", "relayVisible", "cancel", "denied", "reconnect", "freeze", "timeout", "complete30", "renderUnknown", "thermal", "decodeError", "captureError", "noPacket", "frameIncomplete"}
+var openingPhases = []string{"start", "outcome", "attempt", "signal", "pair", "channel", "packet", "frame", "decode", "visible", "privateVisible", "relayVisible", "cancel", "denied", "reconnect", "freeze", "timeout", "complete30", "renderUnknown", "thermal", "decodeError", "captureError", "noPacket", "frameIncomplete"}
 var openingLimits = []int{100, 200, 300, 500, 750, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000, 10000, 13000, 16000, 20000, 30000, 60000, 120000}
 
 func (r openingReport) valid() bool {
@@ -72,6 +73,7 @@ func (g *gateway) openingEvent(w http.ResponseWriter, r *http.Request, u, id str
 			return
 		}
 	}
+	data.openingReport.device = r.PathValue("device")
 	key := fingerprint(u + "/" + r.PathValue("device") + "/" + id)
 	for _, point := range data.Points {
 		data.Event, data.Ms, data.Attempt = point.Event, point.Ms, point.Attempt
@@ -160,13 +162,31 @@ func (g *gateway) countOpening(key, user string, r openingReport, now time.Time)
 			return false
 		}
 		m.openingGroups[group] = true
-		o = openingState{day: day, expires: now.Add(3 * time.Minute), group: group, seen: map[string]bool{}}
+		o = openingState{day: day, slot: now.UTC().Add(8 * time.Hour).Truncate(15 * time.Minute).Format("15:04"), expires: now.Add(3 * time.Minute), group: group, seen: map[string]bool{}}
 		m.opens[key] = o
 	}
 	if o.group != r.group() {
 		return false
 	}
-	count := func(metric string) { g.countLocked(o.day+"/exp/"+o.group+"/"+metric, 1) }
+	count := func(metric string) {
+		g.countLocked(o.day+"/exp/"+o.group+"/"+metric, 1)
+		// Keep a single aggregate per quarter hour, no account or device identifiers.
+		// Use the opening's first report, even for later callbacks across midnight.
+		if r.Kind == "open" {
+			switch metric {
+			case "start", "first", "relayFirst", "promoted":
+				g.watchOpeningLocked(user, o.day, r.Network, metric)
+			case "attempt":
+				if o.seen["relayFirst"] && !o.seen["visible"] && r.Ms >= o.shown && r.Attempt > 1 {
+					g.watchOpeningLocked(user, o.day, r.Network, "retry")
+				}
+			}
+			switch metric {
+			case "start", "directFirst", "relayFirst", "promoted", "first", "outCancel", "outTimeout", "outDecode", "outCapture", "outDenied", "outUnknown":
+				g.countLocked(o.day+"/open15/"+o.slot+"/"+metric, 1)
+			}
+		}
+	}
 	once := func(event string) bool {
 		if o.seen[event] {
 			return false
@@ -213,7 +233,51 @@ func (g *gateway) countOpening(key, user string, r openingReport, now time.Time)
 		return true
 	}
 	count(event)
-	if event == "visible" || event == "relayVisible" {
+	// New viewers append one outcome after the first verified display or
+	// when observation ends. Cumulative snapshots are time-sorted above.
+	// Older viewers never enter this denominator.
+	if event == "outcome" {
+		switch {
+		case o.seen["shown"]:
+			count("outShown")
+			if o.seen["timeout"] {
+				count("outRecovered")
+			}
+		case o.seen["renderUnknown"]:
+			count("outUnknown")
+		case o.seen["cancel"]:
+			count("outCancel")
+		case o.seen["denied"]:
+			count("outDenied")
+		case o.seen["decodeError"]:
+			count("outDecode")
+			m.live.issue(user, r.device, "decodeError", false)
+		case o.seen["captureError"]:
+			count("outCapture")
+			m.live.issue(user, r.device, "captureError", false)
+		case o.seen["timeout"]:
+			count("outTimeout")
+			// One deepest confirmed milestone per timed-out opening, not per retry.
+			stage := "BeforeAnswer"
+			for _, k := range []string{"signal", "pair", "channel", "packet", "frame", "decode"} {
+				if o.seen[k] {
+					stage = strings.ToUpper(k[:1]) + k[1:]
+				}
+			}
+			m.live.issue(user, r.device, "timeout"+stage, false)
+			if stage == "BeforeAnswer" {
+				count("timeoutBeforeAnswer")
+			} else {
+				count("timeoutAfter" + stage)
+			}
+		default:
+			count("outUnknown")
+		}
+	}
+	if event == "visible" {
+		m.live.directPicture(user, r.device, now)
+	}
+	if event == "visible" || event == "privateVisible" || event == "relayVisible" {
 		if event == "visible" && o.seen["relayFirst"] && r.Ms >= o.shown {
 			count("promoted")
 			for _, limit := range openingLimits {
@@ -231,6 +295,8 @@ func (g *gateway) countOpening(key, user string, r openingReport, now time.Time)
 			if event == "relayVisible" {
 				o.seen["relayFirst"] = true
 				count("relayFirst")
+			} else if event == "privateVisible" {
+				count("privateFirst")
 			} else {
 				count("directFirst")
 				// Separate denominator so days containing legacy data do not
@@ -260,8 +326,11 @@ func (g *gateway) countOpening(key, user string, r openingReport, now time.Time)
 	return true
 }
 func readOpenings(t *bolt.Tx, day string) (map[string]map[string]int, error) {
+	return readTransportGroups(t, day, "exp")
+}
+func readTransportGroups(t *bolt.Tx, day, category string) (map[string]map[string]int, error) {
 	out := map[string]map[string]int{}
-	prefix := "/transport/" + day + "/exp/"
+	prefix := "/transport/" + day + "/" + category + "/"
 	cursor := bucket(t, "counts").Cursor()
 	for k, _ := cursor.Seek([]byte(prefix)); k != nil && strings.HasPrefix(string(k), prefix); k, _ = cursor.Next() {
 		group, event, ok := strings.Cut(string(k[len(prefix):]), "/")

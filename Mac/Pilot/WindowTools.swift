@@ -19,6 +19,11 @@ struct WindowLayout: Equatable {
       width: visible.width * CGFloat(w) / 1000, height: visible.height * CGFloat(h) / 1000
     ).integral.intersection(visible)
   }
+  func matches(_ actual: CGRect, in visible: CGRect) -> Bool {
+    let target = frame(visible: visible)
+    return abs(target.minX - actual.minX) <= 2 && abs(target.minY - actual.minY) <= 2
+      && abs(target.width - actual.width) <= 2 && abs(target.height - actual.height) <= 2
+  }
   static func describe(_ r: CGRect, in screen: CGRect) -> String {
     let fields = [
       (r.minX - screen.minX) / screen.width, (r.minY - screen.minY) / screen.height,

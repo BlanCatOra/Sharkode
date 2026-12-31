@@ -34,6 +34,7 @@ var sendInput = user.NewProc("SendInput")
 type winDesktop struct {
 	dragMu         sync.Mutex
 	dragTimer      *time.Timer
+	rightDrag      bool
 	dragGeneration uint64
 	field          uintptr
 	title          string
@@ -137,9 +138,13 @@ var enumerate = syscall.NewCallback(func(hwnd, param uintptr) uintptr {
 	if path != "" {
 		base := filepath.Base(path)
 		name = strings.TrimSuffix(base, filepath.Ext(base))
-		if _, ok := list.icons[path]; !ok {
+		if _, ok := list.icons[path]; list.icons != nil && !ok {
 			list.icons[path] = executableIcon(path)
 		}
+	}
+	if list.icons == nil {
+		list.entries = append(list.entries, windowTarget{ID: id, App: name, Title: w.title, Minimized: w.minimized})
+		return 1
 	}
 	title := strings.TrimSpace(w.title)
 	watch := ""
@@ -167,6 +172,13 @@ func (*winDesktop) windows() []windowTarget {
 		}
 	}
 	return append(screens, list.entries...)
+}
+func activatePinned(sc screenContext, retry bool) bool {
+	return confirmForeground(sc.window, func() uintptr { h, _, _ := foreground.Call(); return h }, func() bool {
+		fresh, err := windowGeometry(sc.window, sc.pinned)
+		enabled, _, _ := user.NewProc("IsWindowEnabled").Call(sc.window)
+		return err == nil && enabled != 0 && fresh.title == sc.title && fresh.width == sc.width && fresh.height == sc.height
+	}, func() { user.NewProc("SetForegroundWindow").Call(sc.window) }, func() { time.Sleep(25 * time.Millisecond) }, retry)
 }
 func (d *winDesktop) reveal(id string) error {
 	_, raw, ok := strings.Cut(id, "/")
@@ -196,11 +208,12 @@ func (d *winDesktop) reveal(id string) error {
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
-	if _, err := windowGeometry(hwnd, id); err != nil {
+	sc, err := windowGeometry(hwnd, id)
+	if err != nil {
 		return err
 	}
 	if top, _, _ := foreground.Call(); top != hwnd {
-		user.NewProc("SetForegroundWindow").Call(hwnd)
+		activatePinned(sc, true)
 	}
 	// Windows can deny foreground activation. The isolated window can still be
 	// previewed; clicks and typing independently verify their destination.
@@ -220,6 +233,10 @@ func (d *winDesktop) captureWindow(id string) ([]byte, screenContext, string, er
 	if err != nil {
 		return nil, ctx, "", err
 	}
+	return d.captureBounded(ctx, 0, 0, true)
+}
+
+func (d *winDesktop) captureBounded(ctx screenContext, rawW, rawH int, cursor bool) ([]byte, screenContext, string, error) {
 	// An unresponsive third-party window may block PrintWindow. Bound workers and
 	// release the host request loop even if that application never responds.
 	select {
@@ -235,7 +252,7 @@ func (d *winDesktop) captureWindow(id string) ([]byte, screenContext, string, er
 	}
 	ch := make(chan result, 1)
 	go func() {
-		data, frame, title, err := capturePixels(ctx)
+		data, frame, title, err := capturePixelsSized(ctx, rawW, rawH, cursor)
 		<-d.captureSlot
 		ch <- result{data, frame, title, err}
 	}()
@@ -284,6 +301,10 @@ func captureDesktopAccess() error {
 }
 
 func capturePixels(ctx screenContext) ([]byte, screenContext, string, error) {
+	return capturePixelsSized(ctx, 0, 0, true)
+}
+
+func capturePixelsSized(ctx screenContext, rawW, rawH int, cursor bool) ([]byte, screenContext, string, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if err := captureDesktopAccess(); err != nil {
@@ -295,6 +316,12 @@ func capturePixels(ctx screenContext) ([]byte, screenContext, string, error) {
 	}
 	scale := math.Min(1, 1800/math.Max(float64(ctx.width), float64(ctx.height)))
 	w, h := int(float64(ctx.width)*scale), int(float64(ctx.height)*scale)
+	if rawW > 0 {
+		if ctx.pinned == "" || rawH <= 0 || rawW > 4096 || rawH > 4096 || !windowAllowsProbe(ctx.window) || windowID(ctx.window) != ctx.pinned {
+			return nil, ctx, "", fail
+		}
+		w, h = rawW, rawH
+	}
 	if w < 1 || h < 1 {
 		return nil, ctx, "", fail
 	}
@@ -362,9 +389,18 @@ func capturePixels(ctx screenContext) ([]byte, screenContext, string, error) {
 	if ok == 0 {
 		return nil, ctx, "", fail
 	}
-	drawCapturedCursor(mem, ctx, w, h)
+	if cursor {
+		drawCapturedCursor(mem, ctx, w, h)
+	}
 	if flushed, _, _ := gdi.NewProc("GdiFlush").Call(); flushed == 0 {
 		return nil, ctx, "", fail
+	}
+	if rawW > 0 {
+		fresh, err := windowGeometry(ctx.window, ctx.pinned)
+		if err != nil || fresh.width != ctx.width || fresh.height != ctx.height || !windowAllowsProbe(ctx.window) || captureDesktopAccess() != nil {
+			return nil, ctx, "", fail
+		}
+		return bytes.Clone(unsafe.Slice((*byte)(pixels), 4*w*h)), ctx, ctx.title, nil
 	}
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	copy(img.Pix, unsafe.Slice((*byte)(pixels), len(img.Pix)))
@@ -398,7 +434,7 @@ func capturePixels(ctx screenContext) ([]byte, screenContext, string, error) {
 
 // Draw only the visible system cursor. Window mode must not show a cursor
 // belonging to an overlapping application.
-func drawCapturedCursor(dc uintptr, ctx screenContext, w, h int) {
+func targetCursor(ctx screenContext) (uintptr, int, int) {
 	var c struct {
 		Size, Flags uint32
 		Handle      uintptr
@@ -407,24 +443,54 @@ func drawCapturedCursor(dc uintptr, ctx screenContext, w, h int) {
 	c.Size = uint32(unsafe.Sizeof(c))
 	ok, _, _ := user.NewProc("GetCursorInfo").Call(uintptr(unsafe.Pointer(&c)))
 	if ok == 0 || c.Flags != 1 || c.Handle == 0 {
-		return
+		return 0, 0, 0
 	}
 	x, y := int(c.X)-ctx.left, int(c.Y)-ctx.top
 	if x < 0 || y < 0 || x >= ctx.width || y >= ctx.height {
-		return
+		return 0, 0, 0
 	}
 	if ctx.pinned != "" {
 		hit, _, _ := user.NewProc("WindowFromPoint").Call(uintptr(uint32(c.X)) | uintptr(uint32(c.Y))<<32)
 		root, _, _ := user.NewProc("GetAncestor").Call(hit, 2)
 		if root != ctx.window {
-			return
+			return 0, 0, 0
 		}
+	}
+	return c.Handle, x, y
+}
+
+var systemPointers = sync.OnceValue(func() map[uintptr]string {
+	shapes := map[uintptr]string{}
+	for id, name := range map[uintptr]string{32513: "text", 32649: "hand", 32644: "horizontal", 32645: "vertical", 32515: "cross", 32646: "grab", 32514: "wait", 32642: "nwse", 32643: "nesw"} {
+		if handle, _, _ := user.NewProc("LoadCursorW").Call(0, id); handle != 0 {
+			shapes[handle] = name
+		}
+	}
+	return shapes
+})
+
+func (*winDesktop) pointerSample(ctx screenContext) object {
+	handle, x, y := targetCursor(ctx)
+	if handle == 0 {
+		return object{"shape": "hidden"}
+	}
+	shape := systemPointers()[handle]
+	if shape == "" {
+		shape = "arrow"
+	}
+	return object{"shape": shape, "x": float64(x) / float64(max(1, ctx.width-1)), "y": float64(y) / float64(max(1, ctx.height-1))}
+}
+
+func drawCapturedCursor(dc uintptr, ctx screenContext, w, h int) {
+	handle, x, y := targetCursor(ctx)
+	if handle == 0 {
+		return
 	}
 	var i struct {
 		Icon, HotX, HotY uint32
 		Mask, Color      uintptr
 	}
-	ok, _, _ = user.NewProc("GetIconInfo").Call(c.Handle, uintptr(unsafe.Pointer(&i)))
+	ok, _, _ := user.NewProc("GetIconInfo").Call(handle, uintptr(unsafe.Pointer(&i)))
 	if ok == 0 {
 		return
 	}
@@ -453,7 +519,7 @@ func drawCapturedCursor(dc uintptr, ctx screenContext, w, h int) {
 	if b.Width <= 0 || b.Height <= 0 {
 		return
 	}
-	user.NewProc("DrawIconEx").Call(dc, uintptr((x-int(i.HotX))*w/ctx.width), uintptr((y-int(i.HotY))*h/ctx.height), c.Handle, uintptr(max(1, int(b.Width)*w/ctx.width)), uintptr(max(1, int(b.Height)*h/ctx.height)), 0, 0, 3)
+	user.NewProc("DrawIconEx").Call(dc, uintptr((x-int(i.HotX))*w/ctx.width), uintptr((y-int(i.HotY))*h/ctx.height), handle, uintptr(max(1, int(b.Width)*w/ctx.width)), uintptr(max(1, int(b.Height)*h/ctx.height)), 0, 0, 3)
 }
 
 // Native INPUT is 40 bytes on both supported Windows architectures (amd64, arm64).
@@ -512,9 +578,6 @@ func runAutomation(hwnd uintptr, script string, env ...string) error {
 	return command.Run()
 }
 
-//go:embed scroll_bottom.ps1
-var scrollBottomScript string
-
 func focusEditable(hwnd uintptr, mode voiceFocus) error {
 	if mode == focusAgent {
 		if err := runAutomation(hwnd, antigravityFocusScript); err != nil {
@@ -523,6 +586,12 @@ func focusEditable(hwnd uintptr, mode voiceFocus) error {
 				return errors.New("当前焦点在其他输入框，请点选 Antigravity 对话框后重试。")
 			}
 			return errors.New("未能确认 Antigravity 当前对话的消息框，请打开对话并点选消息框。")
+		}
+		return nil
+	}
+	if mode == focusMuse {
+		if err := runAutomation(hwnd, focusScript, "PULSELINK_MUSE=1"); err != nil {
+			return errors.New("请打开 Muse 对话并点选消息框后重试。")
 		}
 		return nil
 	}
@@ -556,7 +625,11 @@ func (d *winDesktop) releaseDragLocked() {
 		d.dragTimer.Stop()
 		d.dragTimer = nil
 		d.dragGeneration++
-		send([]inputRecord{mouseRecord(4, 0)})
+		up := uint32(4)
+		if d.rightDrag {
+			up = 16
+		}
+		send([]inputRecord{mouseRecord(up, 0)})
 	}
 }
 
@@ -594,7 +667,14 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 		if json.Unmarshal(raw, &v) != nil || v.X == nil || v.Y == nil || math.Abs(*v.X) > 2048 || math.Abs(*v.Y) > 2048 {
 			return errors.New("无效触摸板输入。")
 		}
-		if v.Kind == "dragUp" || v.Kind == "dragDown" || v.Kind == "dragMove" {
+		absolute := v.Kind == "rightDownTo" || v.Kind == "dragDownTo" || v.Kind == "dragMoveTo"
+		if absolute {
+			if *v.X < 0 || *v.X > 1 || *v.Y < 0 || *v.Y > 1 {
+				return errors.New("拖动位置无效。")
+			}
+			v.Kind = strings.TrimSuffix(v.Kind, "To")
+		}
+		if v.Kind == "rightDown" || v.Kind == "dragUp" || v.Kind == "dragDown" || v.Kind == "dragMove" {
 			d.dragMu.Lock()
 			defer d.dragMu.Unlock()
 			if v.Kind == "dragUp" {
@@ -617,10 +697,16 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 		x := float64(int(point.X)-bounds.left) / float64(max(1, bounds.width-1))
 		y := float64(int(point.Y)-bounds.top) / float64(max(1, bounds.height-1))
 		endX, endY := max(0., min(1., x+*v.X)), max(0., min(1., y+*v.Y))
+		if absolute {
+			endX, endY = *v.X, *v.Y
+			px, py := relativePoint(bounds, endX, endY)
+			point.X, point.Y = int32(px), int32(py)
+			x, y = endX, endY
+		}
 		if v.Kind != "move" && (x < 0 || x > 1 || y < 0 || y > 1) {
 			return errors.New("请先将指针移入目标窗口。")
 		}
-		if v.Kind == "dragDown" {
+		if v.Kind == "rightDown" || v.Kind == "dragDown" {
 			if ctx.pinned != "" {
 				hit, _, _ := user.NewProc("WindowFromPoint").Call(uintptr(uint64(uint32(point.X)) | uint64(uint32(point.Y))<<32))
 				root, _, _ := user.NewProc("GetAncestor").Call(hit, 2)
@@ -629,7 +715,17 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 				}
 			}
 			d.releaseDragLocked()
-			if err := send([]inputRecord{mouseRecord(2, 0)}); err != nil {
+			if absolute {
+				if ok, _, _ := user.NewProc("SetCursorPos").Call(uintptr(point.X), uintptr(point.Y)); ok == 0 {
+					return errors.New("无法移动指针。")
+				}
+			}
+			d.rightDrag = v.Kind == "rightDown"
+			down := uint32(2)
+			if d.rightDrag {
+				down = 8
+			}
+			if err := send([]inputRecord{mouseRecord(down, 0)}); err != nil {
 				return err
 			}
 			d.renewDragLocked()
@@ -639,7 +735,7 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 			if d.dragTimer == nil {
 				return nil
 			}
-			if *v.X != 0 || *v.Y != 0 {
+			if absolute || *v.X != 0 || *v.Y != 0 {
 				xx := bounds.left + int(math.Round(endX*float64(bounds.width-1)))
 				yy := bounds.top + int(math.Round(endY*float64(bounds.height-1)))
 				if ok, _, _ := user.NewProc("SetCursorPos").Call(uintptr(xx), uintptr(yy)); ok == 0 {
@@ -698,16 +794,12 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 	}
 	current := ctx
 	if ctx.pinned != "" {
+		if enabled, _, _ := user.NewProc("IsWindowEnabled").Call(ctx.window); enabled == 0 && windowID(ctx.window) == ctx.pinned {
+			return errors.New("请在主屏幕查看并操作弹窗。")
+		}
 		if top, _, _ := foreground.Call(); top != ctx.window {
-			if _, err := windowGeometry(ctx.window, ctx.pinned); err != nil {
-				return err
-			}
-			user.NewProc("SetForegroundWindow").Call(ctx.window)
-			for i := 0; i < 10; i++ {
-				if top, _, _ := foreground.Call(); top == ctx.window {
-					break
-				}
-				time.Sleep(25 * time.Millisecond)
+			if !activatePinned(ctx, gesture["type"] != nil || gesture["autoType"] != nil) {
+				return errors.New("Windows 未允许置前此窗口，请从整屏视图点选它。")
 			}
 		}
 		fresh, err := windowGeometry(ctx.window, ctx.pinned)
@@ -732,7 +824,7 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 	}
 	for name, raw := range gesture {
 		switch name {
-		case "padDouble", "secondaryClick", "padWheel", "pointerMove", "click", "scroll", "scrollToBottom", "scrollPixels":
+		case "padDouble", "secondaryClick", "padWheel", "pointerMove", "click", "scroll", "scrollPixels":
 			maxDelta := 10
 			if name == "padWheel" {
 				maxDelta = 2048
@@ -755,16 +847,6 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 					}
 					return errors.New("目标位置被遮挡，请重新确认窗口。")
 				}
-			}
-			if name == "scrollToBottom" {
-				if ctx.pinned == "" {
-					return errors.New("请先选择对话所在的窗口。")
-				}
-				err := runAutomation(ctx.window, scrollBottomScript, fmt.Sprintf("SHARKODE_X=%d", x), fmt.Sprintf("SHARKODE_Y=%d", y))
-				if err != nil {
-					return errors.New("此区域未提供滚动条，请在对话正文中上下滑动。")
-				}
-				return nil
 			}
 			if name == "scroll" || name == "scrollPixels" {
 				// WM_MOUSEWHEEL carries its own screen location. Do not move the
@@ -967,6 +1049,9 @@ func (d *winDesktop) control(gesture map[string]json.RawMessage, ctx screenConte
 			}
 			if ctx.pinned != "" && (d.field == 0 || focusedChild(ctx.window) != d.field || windowID(ctx.window) != ctx.pinned || titleOf(ctx.window) != d.title || d.title != ctx.title) {
 				return errors.New("窗口内容或输入焦点已变化，请从手机重新点选输入框。")
+			}
+			if top, _, _ := foreground.Call(); top != ctx.window {
+				return errors.New("前台窗口已变化，请确认后再发送。")
 			}
 			return send(records)
 		}

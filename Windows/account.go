@@ -6,6 +6,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -61,6 +62,9 @@ func (p profile) post(path string, v any) ([]byte, error) {
 	return p.postContext(context.Background(), path, v)
 }
 func (p profile) postContext(ctx context.Context, path string, v any) ([]byte, error) {
+	return p.postTimed(ctx, path, v, nil)
+}
+func (p profile) postTimed(ctx context.Context, path string, v any, received *time.Time) ([]byte, error) {
 	body, e := json.Marshal(v)
 	if e != nil {
 		return nil, e
@@ -71,6 +75,9 @@ func (p profile) postContext(ctx context.Context, path string, v any) ([]byte, e
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Sharkode-Meter", "1")
+	if strings.HasPrefix(path, "private-relay/") {
+		req.Header.Set("X-Sharkode-Client", "Windows/"+releaseVersion+"/"+releaseBuild)
+	}
 	if strings.HasSuffix(path, "/pull") {
 		req.Header.Set("X-Sharkode-Upload-Meter", "1")
 		req.Header.Set("X-Sharkode-Client", "Windows/"+releaseVersion+"/"+releaseBuild)
@@ -87,6 +94,12 @@ func (p profile) postContext(ctx context.Context, path string, v any) ([]byte, e
 		return nil, e
 	}
 	defer resp.Body.Close()
+	if received != nil {
+		*received, _ = http.ParseTime(resp.Header.Get("Date"))
+		if received.IsZero() {
+			*received = time.Now()
+		}
+	}
 	if resp.StatusCode != 200 && resp.StatusCode != 204 {
 		return nil, accountStatusError(resp.StatusCode)
 	}
@@ -116,7 +129,7 @@ func (p profile) link() url.URL {
 	}
 	return url.URL{Scheme: "sharkode", Host: net.JoinHostPort(u.Hostname(), port), RawQuery: url.Values{"device": {p.Device}}.Encode(), Fragment: base64.StdEncoding.EncodeToString(p.Key)}
 }
-func (p profile) process(ctx context.Context, h *host, peer *peerSession, raw []byte) error {
+func (p profile) process(ctx context.Context, h *host, peer *peerSession, raw []byte, now float64) error {
 	var req struct {
 		packet
 		RelayDenied string `json:"relayDenied"`
@@ -141,24 +154,26 @@ func (p profile) process(ctx context.Context, h *host, peer *peerSession, raw []
 		return err
 	}
 	var call struct {
-		Request map[string]json.RawMessage
-		Expires float64
+		Request     map[string]json.RawMessage
+		Expires     float64
+		StillDigest []byte
 	}
 	if err = json.Unmarshal(plain, &call); err != nil {
 		return err
 	}
-	now := float64(time.Now().UnixMilli()) / 1000
-	if call.Expires < now || call.Expires > now+60 {
-		return errors.New("请求已过期")
-	}
 	var result object
-	if req.RelayDenied != "" && isRelayPicture(call.Request) {
+	if !h.acceptSignal(req.ID, call.Expires, now) {
+		result = reject("请求已过期或重复，请检查手机和电脑的自动时间设置后重试。")
+	} else if req.RelayDenied != "" && isRelayPicture(call.Request) {
 		result = reject("当前无法使用画面中转，请切换网络后重试直连。")
 	} else {
 		result, err = p.execute(ctx, h, peer, call.Request)
 	}
 	if err != nil {
 		return err
+	}
+	if call.Request["screen"] != nil || call.Request["window"] != nil {
+		compactRelayStill(result, call.StillDigest)
 	}
 	data, err := json.Marshal(result)
 	if err != nil {
@@ -178,8 +193,10 @@ func (p profile) process(ctx context.Context, h *host, peer *peerSession, raw []
 	return err
 }
 func (p profile) work(ctx context.Context, h *host, peer *peerSession, report func(bool), expired func()) {
+	pullFailures := 0
 	for ctx.Err() == nil {
-		raw, err := p.postContext(ctx, "devices/"+p.Device+"/pull", nil)
+		var received time.Time
+		raw, err := p.postTimed(ctx, "devices/"+p.Device+"/pull", nil, &received)
 		if ctx.Err() != nil {
 			return
 		}
@@ -188,12 +205,30 @@ func (p profile) work(ctx context.Context, h *host, peer *peerSession, report fu
 			return
 		}
 		report(err == nil)
+		delay := 3 * time.Second
+		if err == nil {
+			pullFailures = 0
+		} else {
+			var transport *url.Error
+			if errors.As(err, &transport) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+				if pullFailures == 0 {
+					delay = 250 * time.Millisecond
+				} else if pullFailures == 1 {
+					delay = time.Second
+				}
+				pullFailures++
+			}
+		}
 		if err == nil && len(raw) > 0 {
-			err = p.process(ctx, h, peer, raw)
+			err = p.process(ctx, h, peer, raw, float64(received.UnixMilli())/1000)
 		}
 		if err != nil {
 			fmt.Println("公网连接：", err)
-			time.Sleep(3 * time.Second)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+			}
 		}
 	}
 }
@@ -244,6 +279,14 @@ func deviceInvitation(ctx context.Context, display func(url.URL), bind func(*pro
 
 // The same billing and transfer logic handles authenticated relay and direct requests.
 func (p profile) execute(ctx context.Context, h *host, peer *peerSession, req map[string]json.RawMessage) (object, error) {
+	if raw := req["chat"]; raw != nil && len(req) == 1 {
+		return h.canvasRPC(ctx, raw, func(action, phase string) error {
+			check, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			_, err := p.postContext(check, "commerce/meter", map[string]string{"Device": p.Device, "Action": action, "Phase": phase})
+			return err
+		}), nil
+	}
 	var result object
 	var command struct {
 		Value struct {
@@ -320,4 +363,46 @@ func isRelayPicture(request map[string]json.RawMessage) bool {
 		}
 	}
 	return false
+}
+
+func (h *host) acceptSignal(id string, expires, now float64) bool {
+	if expires < now || expires > now+60 {
+		return false
+	}
+	h.signalMu.Lock()
+	defer h.signalMu.Unlock()
+	if h.signals == nil {
+		h.signals = make(map[string]float64)
+	}
+	if len(h.signals) >= 512 {
+		for k, v := range h.signals {
+			if v < now {
+				delete(h.signals, k)
+			}
+		}
+	}
+	id = strings.ToLower(id)
+	if _, used := h.signals[id]; used || len(h.signals) >= 8192 {
+		return false
+	}
+	h.signals[id] = expires
+	return true
+}
+
+// The digest travels inside the encrypted request. Never suppress fresh frame IDs.
+func compactRelayStill(reply object, digest []byte) {
+	if len(digest) != sha256.Size {
+		return
+	}
+	box, _ := reply["state"].(object)
+	state, _ := box["_0"].(object)
+	frame, _ := state["frame"].(object)
+	image, _ := frame["jpeg"].([]byte)
+	if len(image) == 0 {
+		return
+	}
+	sum := sha256.Sum256(image)
+	if bytes.Equal(sum[:], digest) {
+		frame["jpeg"] = []byte{}
+	}
 }

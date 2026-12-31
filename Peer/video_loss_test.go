@@ -117,13 +117,15 @@ func TestQuietDesktopRecovery(t *testing.T) {
 // before packetization. No later IDR is available to disguise lost media.
 type lossNet struct {
 	transport.Net
-	dropAllVideo  atomic.Bool
-	remaining     atomic.Int32
-	burst         int32
-	first         bool
-	dropped       atomic.Int32
-	feedbackDelay time.Duration
-	feedbackSent  atomic.Bool
+	dropAllVideo   atomic.Bool
+	limitVideo     atomic.Int32
+	remaining      atomic.Int32
+	burst          int32
+	first          bool
+	dropped        atomic.Int32
+	beforeFeedback time.Duration
+	feedbackDelay  time.Duration
+	feedbackSent   atomic.Bool
 }
 type lossConn struct {
 	transport.UDPConn
@@ -138,7 +140,7 @@ func (l *lossNet) ListenUDP(network string, addr *net.UDPAddr) (transport.UDPCon
 	return &lossConn{c, l}, nil
 }
 func (c *lossConn) WriteTo(b []byte, dst net.Addr) (int, error) {
-	if len(b) > 12 && b[0]>>6 == 2 && b[1]&127 >= 96 && c.network.dropAllVideo.Load() {
+	if len(b) > 12 && b[0]>>6 == 2 && b[1]&127 >= 96 && (c.network.dropAllVideo.Load() || (c.network.limitVideo.Load() > 0 && len(b) > int(c.network.limitVideo.Load()))) {
 		c.network.dropped.Add(1)
 		return len(b), nil
 	}
@@ -153,6 +155,10 @@ func (c *lossConn) WriteTo(b []byte, dst net.Addr) (int, error) {
 	// feedback write returns to update the NACK counters.
 	delay := c.network.feedbackDelay
 	feedback := delay != 0 && len(b) > 8 && b[0]>>6 == 2 && b[1] == 205
+	if c.network.beforeFeedback > 0 && len(b) > 8 && b[0]>>6 == 2 && b[1] == 205 {
+		time.Sleep(c.network.beforeFeedback)
+		c.network.feedbackSent.Store(true)
+	}
 	n, err := c.UDPConn.WriteTo(b, dst)
 	if feedback && err == nil {
 		c.network.feedbackSent.Store(true)
@@ -163,6 +169,10 @@ func (c *lossConn) WriteTo(b []byte, dst net.Addr) (int, error) {
 
 func TestRepairPacedPicture(t *testing.T) {
 	repairPacedPicture(t, 1, "middle", 0)
+}
+
+func TestRepairCellularBurst(t *testing.T) {
+	repairPacedPicture(t, 12, "cell", 44*time.Millisecond)
 }
 
 func TestRepairBurstPicture(t *testing.T) {
@@ -194,6 +204,10 @@ func repairPacedPicture(t *testing.T, burst int32, position string, feedbackDela
 	defer h.Close()
 	var v *Link
 	feedback := &lossNet{Net: base, feedbackDelay: feedbackDelay}
+	if position == "cell" {
+		feedback.beforeFeedback = feedbackDelay
+		feedback.feedbackDelay = 0
+	}
 	if feedbackDelay > 0 {
 		v, e = linkOnNetwork("", "", "auto", false, feedback)
 	} else {

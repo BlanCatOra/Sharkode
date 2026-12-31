@@ -18,9 +18,10 @@ const maxUpdates = 48
 var errUpdate = errors.New("invalid or expired ICE update")
 
 type candidateUpdate struct {
-	Generation string
-	Lines      []string
-	Complete   bool
+	Generation     string
+	Lines          []string
+	Complete       bool
+	DirectLoopback bool `json:",omitempty"`
 }
 type exchangeState struct {
 	sync.Mutex
@@ -76,6 +77,7 @@ func (p *Link) CandidateBatch() string {
 	complete := p.pc.ICEGatheringState() == w.ICEGatheringStateComplete
 	d := p.pc.LocalDescription()
 	u := candidateUpdate{Generation: iceGeneration(d), Complete: complete}
+	u.DirectLoopback = p.network.directLoopbackReady.Load()
 	if u.Generation == "" {
 		return ""
 	}
@@ -97,7 +99,7 @@ func snapshotLines(sdp string, previous []string, complete bool) []string {
 	var counts [4]int
 	group := func(c string) int {
 		f := strings.Fields(c)
-		if len(f) < 8 || f[1] != "1" || !strings.EqualFold(f[2], "udp") {
+		if len(f) < 8 || f[1] != "1" || !(strings.EqualFold(f[2], "udp") || (strings.EqualFold(f[2], "tcp") && strings.Contains(c, "tcptype passive"))) {
 			return -1
 		}
 		g := 0
@@ -180,7 +182,8 @@ func (p *Link) ApplyBatch(raw string) error {
 			return errUpdate
 		}
 		fields := strings.Fields(line)
-		if len(fields) < 8 || !strings.EqualFold(fields[2], "udp") {
+		tcp := len(fields) >= 8 && strings.EqualFold(fields[2], "tcp")
+		if len(fields) < 8 || !(strings.EqualFold(fields[2], "udp") || tcp && p.network != nil && p.network.tcp != nil && p.network.tcp.role == viewerTCP) {
 			return errUpdate
 		}
 		for i := 8; i < len(fields); i += 2 {
@@ -192,6 +195,9 @@ func (p *Link) ApplyBatch(raw string) error {
 		if e != nil || c.Component() != 1 || c.Port() < 1 || c.Port() > 65535 {
 			return errUpdate
 		}
+		if tcp && (c.TCPType() != ice.TCPTypePassive || c.Type() != ice.CandidateTypeHost || c.Port() < 1024) {
+			return errUpdate
+		}
 		ip, e := netip.ParseAddr(c.Address())
 		if e != nil || !ip.Unmap().IsGlobalUnicast() || ip.Zone() != "" {
 			continue
@@ -200,6 +206,11 @@ func (p *Link) ApplyBatch(raw string) error {
 		pending = append(pending, line)
 	}
 	// Reject a malformed tail before submitting any part of a snapshot.
+	if len(pending) != 0 && p.direct.hasResolvedAddress() {
+		if routes := p.holdDirectRoutes(); routes != nil {
+			defer p.network.installingDirect.CompareAndSwap(routes, nil)
+		}
+	}
 	for _, line := range pending {
 		if e := p.pc.AddICECandidate(w.ICECandidateInit{Candidate: "candidate:" + line}); e != nil {
 			return e
@@ -208,7 +219,15 @@ func (p *Link) ApplyBatch(raw string) error {
 		s.applied++
 		s.lastRemote = time.Now()
 	}
+	p.addTailnetCandidates(pending)
+	if u.DirectLoopback {
+		p.network.peerLoopbackReady.Store(true)
+	}
+	p.addDirectCandidates(p.direct.candidates(p.network, pending))
 	s.remoteDone = u.Complete
+	if u.Complete && p.network != nil {
+		p.network.setDirectPending(false)
+	}
 	return nil
 }
 
@@ -234,8 +253,12 @@ func (p *Link) retryDiscovery() bool {
 	if !finished {
 		return false
 	}
-	switch p.FailureCategory() {
-	case "ice", "family", "noMap", "phoneMap":
+	return retryCategory(p.FailureCategory())
+}
+
+func retryCategory(category string) bool {
+	switch category {
+	case "ice", "family", "noMap", "phoneMap", "hostMap":
 		return true
 	}
 	return false
@@ -243,7 +266,12 @@ func (p *Link) retryDiscovery() bool {
 
 // ViewerReady has the same deadline as Ready. Only the initial viewer may
 // advance to full discovery once both peers confirm no more addresses.
-func (p *Link) ViewerReady(ms int) bool {
+func (p *Link) ViewerReady(ms int) (ok bool) {
+	defer func() {
+		if ok {
+			p.rememberPath()
+		}
+	}()
 	if ms <= 3200 || p.thorough {
 		return p.Ready(ms)
 	}
@@ -257,6 +285,10 @@ func (p *Link) ViewerReady(ms int) bool {
 	}
 	if !p.retryDiscovery() {
 		return p.Ready(ms - 2400)
+	}
+	// No shared address family can form a pair with a closed candidate set.
+	if p.FailureCategory() == "family" && p.retryDiscovery() {
+		return false
 	}
 	if p.Ready(800) {
 		return true

@@ -86,3 +86,48 @@ func TestRelayOwnerDetails(t *testing.T) {
 		t.Fatal("unknown amount")
 	}
 }
+
+func TestRouteIssueScope(t *testing.T) {
+	var m routeMeter
+	for range 2 {
+		m.live.relayIssue("a", "mac", "relay_pro_required")
+	}
+	m.live.relayIssue("a", "pc", "relay_disabled")
+	if _, ok := m.dashboard(false)["errors"]; ok {
+		t.Fatal("private rows")
+	}
+	d := m.dashboard(true)
+	if d["error"] != 1 || len(d["errors"].([]relayRow)) != 2 || d["relay"] != 0 {
+		t.Fatal(d)
+	}
+	for i := range m.live.blocked {
+		m.live.blocked[i].row.LastSeen -= 3601
+	}
+	if m.dashboard(true)["error"] != 0 {
+		t.Fatal("expired")
+	}
+}
+
+func TestIssueRecoveryIsPictureScoped(t *testing.T) {
+	var m liveRoutes
+	before := time.Now()
+	m.relayIssue("a", "mac", "relay_disabled")
+	m.issue("a", "mac", "timeoutPair", false)
+	m.relayIssue("a", "pc", "roomTimeout")
+	m.record("a", "mac", "direct")
+	m.directPicture("other", "mac", time.Now())
+	m.directPicture("a", "mac", before)
+	if m.blocked[0].row.RecoveredAt != 0 {
+		t.Fatal("unrelated recovery")
+	}
+	now := time.Now()
+	m.directPicture("a", "mac", now)
+	m.directPicture("a", "mac", now.Add(time.Minute))
+	if m.blocked[0].row.RecoveredAt != now.Unix() || m.failed[0].row.RecoveredAt != now.Unix() || m.blocked[1].row.RecoveredAt != 0 {
+		t.Fatal("wrong first recovery")
+	}
+	m.relayIssue("a", "mac", "relay_disabled")
+	if m.blocked[1].row.RecoveredAt != 0 {
+		t.Fatal("new incident inherited recovery")
+	}
+}

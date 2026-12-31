@@ -1,5 +1,6 @@
 package cn.sharkode.mobile;
 
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
@@ -8,14 +9,33 @@ import android.widget.FrameLayout;
 final class RemoteStage extends ViewGroup {
     private final Main app;
     private final FrameLayout tools;
-    private final View ime,watch,expand,attachment,scroll,hit;
+    private final View ime,watch,expand,attachment,hit,speaker;
     private final android.widget.ImageButton skyButton;
     private final PaperGrid paper;
-    private final android.widget.LinearLayout actions;
+    private final android.widget.LinearLayout actions, trailing;
     private float manualHeight=-1,dragHeight,dragY;
     private final RecordingHalo halo;
 
     private final View screen, ocean, deck;
+    // While reading, a second finger may land on a key instead of on the picture.
+    // End the entire gesture before ViewGroup splits it between the two children.
+    private boolean discardUntilUp;
+    @Override public boolean dispatchTouchEvent(MotionEvent event){
+        int action=event.getActionMasked();
+        if(action==MotionEvent.ACTION_DOWN)discardUntilUp=false;
+        if(discardUntilUp){
+            if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL)discardUntilUp=false;
+            return true;
+        }
+        if(action==MotionEvent.ACTION_POINTER_DOWN&&app.display!=null&&app.display.reading()){
+            discardUntilUp=true;
+            MotionEvent cancel=MotionEvent.obtain(event);
+            cancel.setAction(MotionEvent.ACTION_CANCEL);
+            try{super.dispatchTouchEvent(cancel);}finally{cancel.recycle();}
+            return true;
+        }
+        return super.dispatchTouchEvent(event);
+    }
     private TranscriptBalloon balloon;
     void balloon(TranscriptBalloon next){
         if(balloon!=null)removeView(balloon);
@@ -37,16 +57,23 @@ final class RemoteStage extends ViewGroup {
         addView(deck);
         tools=new FrameLayout(app);addView(tools);addView(app.message);
         actions=new android.widget.LinearLayout(app);actions.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        tools.addView(actions,new FrameLayout.LayoutParams(-2,-1,android.view.Gravity.START));
-        ime=toolButton("手机输入法","keys",app::manualInput);actions.addView(ime);
+        tools.addView(actions,new FrameLayout.LayoutParams(-2,-1,android.view.Gravity.LEFT));
+        trailing=new android.widget.LinearLayout(app);
+        trailing.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        tools.addView(trailing,new FrameLayout.LayoutParams(-2,-1,android.view.Gravity.RIGHT));
+        ime=app.iconButton(actions,"keys","手机输入法",app::manualInput);
         watch=app.iconButton(actions,"bell","需要我时提醒",()->TaskAlerts.configure(app));
         expand=app.iconButton(actions,"expand_view","全屏查看",app.fullscreen::request);
         attachment=app.iconButton(actions,"paperclip","添加附件",app::files);
-        skyButton=(android.widget.ImageButton)app.iconButton(actions,"sky_sparkles","Skydive 实时传音",this::toggleSky);
-        scroll=toolButton("回到底部","down",()->app.gesture("scrollToBottom",.5,.5));
-        tools.addView(scroll,new FrameLayout.LayoutParams(-2,app.dp(24),android.view.Gravity.END|android.view.Gravity.CENTER_VERTICAL));
+        speaker=app.iconButton(trailing,"output_off","收听电脑声音",app.speaker::toggle);
+        skyButton=(android.widget.ImageButton)app.iconButton(trailing,"sky_sparkles","语音控制",this::toggleSky);
+        skyButton.setBackground(null);
+        skyButton.setOnTouchListener((v,event)->{
+            if(event.getActionMasked()==android.view.MotionEvent.ACTION_DOWN)app.sky.primeChoice();
+            return false;
+        });
         FrameLayout grip=new FrameLayout(app);hit=grip;
-        tools.addView(hit,new FrameLayout.LayoutParams(app.dp(60),-1,android.view.Gravity.CENTER));
+        tools.addView(hit,new FrameLayout.LayoutParams(app.dp(72),-1,android.view.Gravity.CENTER));
         View glow=new View(app);
         android.graphics.drawable.GradientDrawable wash=new android.graphics.drawable.GradientDrawable();
         wash.setGradientType(android.graphics.drawable.GradientDrawable.RADIAL_GRADIENT);
@@ -57,11 +84,12 @@ final class RemoteStage extends ViewGroup {
         hit.setContentDescription("调整窗口高度");hit.setOnTouchListener((v,e)->{
             switch(e.getActionMasked()){
                 case android.view.MotionEvent.ACTION_DOWN:snapped=false;
+                    v.getParent().requestDisallowInterceptTouchEvent(true);
                     glow.animate().alpha(1).setDuration(150).start();
                     handle.setBackground(app.rounded(0xb3181818,3));handle.animate().scaleX(1.28f).scaleY(1.4f).setDuration(120).start();dragHeight=screen.getHeight();dragY=e.getRawY();return true;
                 case android.view.MotionEvent.ACTION_MOVE:float raw=dragHeight+e.getRawY()-dragY;
                     float natural=getWidth()*(float)app.h/Math.max(1,app.w);
-                    int max=getHeight()-app.dp(40)-(app.keyboard?Math.min(app.dp(253),Math.round(getHeight()*.72f)):deck.getMeasuredHeight());
+                    int max=getHeight()-tools.getHeight()-(app.keyboard?app.dp(253):deck.getMeasuredHeight());
                     boolean near=natural<=max && Math.abs(raw-natural)<=app.dp(snapped?16:9);
                     if(near&&!snapped)app.haptic(v,android.view.HapticFeedbackConstants.CLOCK_TICK);
                     if(near!=snapped)handle.setBackground(app.rounded(near?0xff1883d5:0xb3181818,3));
@@ -77,9 +105,13 @@ final class RemoteStage extends ViewGroup {
     }
     private void toggleSky(){app.sky.toggle(skyButton);}
     void glyphs(){
-        String label=app.sky.enabled?"退出实时传音":"Skydive 实时传音";
-        if(!label.equals(skyButton.getTag())){
-            skyButton.setTag(label);skyButton.setContentDescription(label);
+        updateSymbol(speaker,app.speaker.enabled()?"output_on":"output_off",app.speaker.enabled()?"关闭电脑声音":"收听电脑声音");
+        ((android.widget.ImageButton)speaker).setColorFilter(!app.speaker.enabled()?0xff18181a:app.speaker.ready()?0xff5856d6:0xffb46f10);
+        String label=app.sky.title();
+        String symbol=(app.sky.enabled&&!app.sky.pilot)?"sky_sparkles":"pilot_outline";
+        if(!(label+symbol).equals(skyButton.getTag())){
+            skyButton.setImageResource(app.drawableId(symbol));
+            skyButton.setTag(label+symbol);skyButton.setContentDescription(label);
             skyButton.setColorFilter(app.sky.enabled?0xff5856d6:0xff18181a);
         }
         boolean watched=TaskAlerts.watched(app);
@@ -93,17 +125,21 @@ final class RemoteStage extends ViewGroup {
         ((android.widget.ImageButton)item).setImageResource(app.drawableId(icon));
         if(animate){item.setScaleX(.78f);item.setScaleY(.78f);item.animate().scaleX(1).scaleY(1).alpha(1).setDuration(210).setInterpolator(new android.view.animation.OvershootInterpolator(1.4f)).start();}
     }
-    private android.widget.TextView toolButton(String text,String icon,Runnable action){
-        android.widget.TextView b=app.text(text,12);b.setPadding(app.dp(9),app.dp(3),app.dp(9),app.dp(3));
-        b.setBackground(StationSheet.chip(app,0x0e151515,16));
-        android.graphics.drawable.Drawable glyph=app.getDrawable(app.drawableId(icon));glyph.setBounds(0,0,app.dp(14),app.dp(14));
-        b.setCompoundDrawablesRelative(glyph,null,null,null);b.setCompoundDrawablePadding(app.dp(4));b.setOnClickListener(v->action.run());return b;
-    }
     private android.widget.LinearLayout editor;
     private android.widget.EditText draft;
     private boolean editing,animatingIme,seenIme,snapped;
     private int inset;
     boolean editing(){return editing;}
+    // The preview starts at the stage origin. Only use space outside keys and tools.
+    int readingTop(float imageBottom,int height,int gap){
+        int y=(int)Math.ceil(imageBottom)+gap;
+        int bottom=full!=null?screen.getHeight():editing?editor.getTop():deckTop;
+        if(tools.isShown()&&y+height>tools.getTop())y=Math.max(y,tools.getBottom()+gap);
+        return y+height+gap<=bottom?y:-1;
+    }
+    int readingBottom(){
+        return horizontal&&tools.isShown()?tools.getTop():screen.getHeight();
+    }
     void resetTarget(){
         if(editing)finishEditing();
         if(draft!=null)draft.setText("");
@@ -139,7 +175,7 @@ final class RemoteStage extends ViewGroup {
         }
         app.releaseCommand();
         editing=true;seenIme=false;inset=0;
-        editor.setVisibility(VISIBLE);editor.setAlpha(0);
+        editor.bringToFront();editor.setVisibility(VISIBLE);editor.setAlpha(0);
         editor.animate().alpha(1).setDuration(180).start();
         deck.setVisibility(INVISIBLE);requestLayout();
         draft.requestFocus();
@@ -157,13 +193,14 @@ final class RemoteStage extends ViewGroup {
     void textAccepted(String value){
         if(draft!=null&&draft.getText().toString().equals(value))draft.setText("");
     }
-    private void dismissPhone(){
+    void dismissPhone(){
         app.getSystemService(android.view.inputmethod.InputMethodManager.class).hideSoftInputFromWindow(draft.getWindowToken(),0);
         if(!seenIme)finishEditing();
     }
     private void finishEditing(){
         if(!editing)return;
         editing=false;inset=0;seenIme=false;draft.clearFocus();editor.setVisibility(GONE);
+        if(full!=null){requestLayout();app.root.requestApplyInsets();return;}
         deck.setVisibility(VISIBLE);deck.setAlpha(0);deck.animate().alpha(1).setDuration(180).start();
         requestLayout();app.root.requestApplyInsets();
     }
@@ -266,7 +303,9 @@ final class RemoteStage extends ViewGroup {
         int width=MeasureSpec.getSize(widthSpec),height=MeasureSpec.getSize(heightSpec);
         if(full!=null){
             app.display.resizing(false);
-            screen.measure(exact(width),exact(height));full.measure(exact(width),exact(height));
+            int usable=editing?Math.max(1,height-inset-app.dp(54)):height;
+            if(editing)editor.measure(exact(width),exact(app.dp(54)));
+            screen.measure(exact(width),exact(usable));full.measure(exact(width),exact(usable));
             app.message.measure(MeasureSpec.makeMeasureSpec(Math.max(0,width-app.dp(32)),MeasureSpec.AT_MOST),MeasureSpec.makeMeasureSpec(height,MeasureSpec.AT_MOST));
             setMeasuredDimension(width,height);return;
         }
@@ -278,7 +317,16 @@ final class RemoteStage extends ViewGroup {
         tools.setVisibility(app.watching()&&!editing?VISIBLE:GONE);ime.setVisibility(keys&&!horizontal?VISIBLE:GONE);
         skyButton.setVisibility(app.sky.available()?VISIBLE:GONE);
         expand.setVisibility(app.fullscreen.available()?VISIBLE:GONE);
-        glyphs();watch.setVisibility(!keys&&!Main.isDisplay(app.target)?VISIBLE:GONE);scroll.setVisibility(app.scrollToBottom&&!horizontal?VISIBLE:GONE);
+        glyphs();watch.setVisibility(!keys&&!Main.isDisplay(app.target)?VISIBLE:GONE);
+        // Keep a central touch target even with keyboard, attachments and Skydive visible.
+        int toolbarWidth=horizontal?width-deckWidth:width;
+        int count=0;
+        for(View v:new View[]{ime,watch,expand,attachment,speaker,skyButton})if(v.getVisibility()==VISIBLE)count++;
+        int item=Math.min(app.dp(44),Math.max(app.dp(30),(toolbarWidth-app.dp(56))/Math.max(1,count)));
+        for(View v:new View[]{ime,watch,expand,attachment,speaker,skyButton}){
+            if(v.getLayoutParams().width!=item){v.getLayoutParams().width=item;v.requestLayout();}
+        }
+        hit.getLayoutParams().width=Math.max(app.dp(44),Math.min(app.dp(72),toolbarWidth-item*count));
         int toolHeight=toolbar?app.dp(40):0;tools.measure(exact(horizontal?width-deckWidth:width),exact(app.watching()?app.dp(40):0));
         int left=app.root.getPaddingLeft(),right=app.root.getPaddingRight();
         int bottom=editing?0:app.root.getPaddingBottom();
@@ -286,17 +334,15 @@ final class RemoteStage extends ViewGroup {
         int desiredScreen=app.watching()?Math.round(width*(float)app.h/Math.max(1,app.w)):0;
         if(manualHeight>=0&&!horizontal)desiredScreen=Math.max(app.dp(70),Math.round(manualHeight));
         if(keys){
-            int minimum=app.dp(horizontal?151:253);
-            int target=horizontal?height:Math.max(minimum,height-desiredScreen-toolHeight);
-            int max=horizontal?height:Math.round(height*.72f);
-            deck.measure(exact(deckWidth),exact(Math.min(max,target)));
+            int target=horizontal?height:StageSizing.keyboardHeight(height-toolHeight,desiredScreen,app.dp(70),app.dp(253));
+            deck.measure(exact(deckWidth),exact(target));
         }else{
             deck.measure(exact(deckWidth),MeasureSpec.makeMeasureSpec(height,MeasureSpec.AT_MOST));
         }
         deckTop=height-deck.getMeasuredHeight();
         if(balloon!=null&&balloon.getVisibility()==VISIBLE)balloon.measure(exact(deckWidth),MeasureSpec.makeMeasureSpec(Math.max(0,deckTop),MeasureSpec.AT_MOST));
         split=horizontal?width-deckWidth:width;
-        int screenHeight=horizontal?height:Math.max(0,Math.min(desiredScreen,deckTop-toolHeight));
+        int screenHeight=horizontal?height:Math.max(0,keys?deckTop-toolHeight:Math.min(desiredScreen,deckTop-toolHeight));
         int baseHeight=screenHeight;
         if(editing){
             editor.measure(exact(width),exact(app.dp(48)));
@@ -318,16 +364,18 @@ final class RemoteStage extends ViewGroup {
     @Override protected void onLayout(boolean changed,int l,int t,int r,int b){
         int w=r-l,h=b-t,sh=screen.getMeasuredHeight();
         if(full!=null){
-            screen.layout(0,0,w,h);full.layout(0,0,w,h);
+            screen.layout(0,0,w,sh);full.layout(0,0,w,sh);
+            if(editing)editor.layout(0,sh,w,sh+editor.getMeasuredHeight());
             int x=(w-app.message.getMeasuredWidth())/2;
             app.message.layout(x,app.dp(12),x+app.message.getMeasuredWidth(),app.dp(12)+app.message.getMeasuredHeight());
             return;
         }
         screen.layout(0,0,split,sh);int toolsY=horizontal?Math.max(0,sh-tools.getMeasuredHeight()):sh;tools.layout(0,toolsY,tools.getMeasuredWidth(),toolsY+tools.getMeasuredHeight());
         // A narrow keyboard toolbar must not put the height handle on the star.
-        int space=tools.getWidth()-(scroll.getVisibility()==VISIBLE?scroll.getWidth():0)-actions.getRight();
-        hit.setVisibility(space>=hit.getWidth()?VISIBLE:INVISIBLE);
-        hit.setTranslationX(Math.max(0,actions.getRight()-hit.getLeft()));
+        int rightEdge=tools.getWidth()-trailing.getWidth();
+        int gripLeft=StageSizing.gripLeft(tools.getWidth(),actions.getRight(),rightEdge,hit.getWidth());
+        hit.setVisibility(!horizontal&&gripLeft>=0?VISIBLE:INVISIBLE);
+        hit.setTranslationX(gripLeft-hit.getLeft());
         int left=app.root.getPaddingLeft(),right=app.root.getPaddingRight(),bottom=editing?0:app.root.getPaddingBottom();
         halo.layout(-left,h+bottom-halo.getMeasuredHeight(),w+right,h+bottom);
         if(editing){

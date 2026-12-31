@@ -61,6 +61,7 @@ func (m *pathSample) observe(p ice.CandidatePath, active bool, now time.Time) {
 		}
 		m.seen = p.Responses
 		m.samples++
+		m.attempts = 0 // A fresh round trip restores the unverified-path budget.
 		m.misses = 0
 		m.awaiting = false
 	} else if (active && p.Age >= 1200*time.Millisecond) || (m.awaiting && now.Sub(m.lastProbe) >= 900*time.Millisecond) {
@@ -138,6 +139,8 @@ func (p *pathPlanner) PlanICE(current uint64, paths []ice.CandidatePath) (uint64
 func (p *pathPlanner) plan(now time.Time, current uint64, paths []ice.CandidatePath) (uint64, []uint64) {
 	changed := p.RecheckSince()
 	force := changed.After(p.lastTick)
+	actual := p.change.Load()
+	newNetwork := actual != nil && actual.After(p.lastTick)
 	hinted := false
 	cadence := 800 * time.Millisecond
 	for _, v := range paths {
@@ -175,6 +178,13 @@ func (p *pathPlanner) plan(now time.Time, current uint64, paths []ice.CandidateP
 		if m == nil {
 			m = &pathSample{}
 			p.paths[v.ID] = m
+		}
+		// A route that failed on Wi-Fi may work on cellular. Give each
+		// exhausted alternative one new check, never for a media-only hint.
+		if newNetwork && v.ID != current && !v.Valid && m.attempts >= 3 {
+			m.attempts = 2
+			m.lastProbe = time.Time{}
+			m.awaiting = false
 		}
 		if force && v.ID != current && v.Valid {
 			// Require a new round trip on a known backup after this network change.
@@ -260,7 +270,7 @@ func (p *pathPlanner) probes(now time.Time, current uint64, paths []ice.Candidat
 	probes := make([]uint64, 0, budget)
 	for len(probes) < budget {
 		var next uint64
-		var priority bool
+		var priority, valid bool
 		for _, v := range paths {
 			if v.ID == current {
 				continue
@@ -283,7 +293,7 @@ func (p *pathPlanner) probes(now time.Time, current uint64, paths []ice.Candidat
 			}
 			proven := recovering && v.Valid && m.misses < 2
 			if next == 0 || (proven && !priority) || (proven == priority && m.lastProbe.Before(p.paths[next].lastProbe)) {
-				next, priority = v.ID, proven
+				next, priority, valid = v.ID, proven, v.Valid
 			}
 		}
 		if next == 0 {
@@ -292,7 +302,9 @@ func (p *pathPlanner) probes(now time.Time, current uint64, paths []ice.Candidat
 		m := p.paths[next]
 		m.lastProbe = now
 		m.awaiting = true
-		m.attempts++
+		if !valid {
+			m.attempts++
+		}
 		probes = append(probes, next)
 	}
 	return probes

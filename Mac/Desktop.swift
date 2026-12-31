@@ -11,13 +11,51 @@ import ApplicationServices
 enum AgentControls {
     static let officeClients: Set<String> = ["workbuddy", "豆包工作", "豆包", "doubao", "doubao work", "doubaowork", "千问办公", "qwen work", "qwenwork", "qwenworkcn"]
 
-    static func agentName(_ name: String) -> String? {
+    static func isMuse(_ bundleID: String) -> Bool {
+        ["com.meta.endo", "com.facebook.hatch"].contains(bundleID.lowercased())
+    }
+
+    static func museComposer(_ hint: String, richText: Bool = false) -> Bool {
+        let text = hint.lowercased()
+        guard !["search", "find in", "搜索", "查找"].contains(where: text.contains) else { return false }
+        return richText || ["composer", "chat-input", "chatinput", "prompt-textarea", "chat input", "ask anything", "send a message", "输入消息", "发送消息", "输入指令", "继续追问", "ask muse", "message muse", "chat with muse", "tell muse", "给 muse", "询问 muse", "向 muse", "给muse", "询问muse", "向muse"].contains(where: text.contains)
+    }
+
+    static func agentName(_ name: String, bundleID: String = "") -> String? {
+        if isMuse(bundleID) { return "Muse" }
         switch name.lowercased() {
         case "cursor": return "Cursor"
         case "opencode", "opencode desktop", "opencode-desktop": return "OpenCode"
-        case "antigravity", "antigravity ide", "google antigravity": return "Antigravity"
+        case "antigravity", "anti gravity", "antigravity ide", "google antigravity": return "Antigravity"
         case "deepseek harness", "deepseek-harness", "deepseekharness": return "DeepSeek Harness"
         default: return nil
+        }
+    }
+
+    static func canvasComposer(_ hint: String, agent: String?, structural: Bool) -> Bool {
+        let text = hint.lowercased().trimmingCharacters(in:.whitespacesAndNewlines)
+        if ["search", "find in", "password", "搜索", "查找", "密码"].contains(where:text.contains) { return false }
+        if structural { return true }
+        let standard = ["发消息","发送消息","输入消息","输入指令","继续追问","输入问题","ask anything","send a message","message ","ask "]
+        if standard.contains(where:text.hasPrefix) { return true }
+        guard agent != nil else { return false }
+        return ["chat-input","chat input","prompt-textarea","message input","send prompt","enter a prompt","输入提示词","描述任务","你想做什么"].contains(where:text.hasPrefix)
+    }
+
+    static func canvasDocument(_ raw:String,provider:String,thread:String)->Bool {
+        guard UUID(uuidString:thread) != nil else {return false}
+        let id=thread.lowercased(),value=raw.lowercased()
+        switch provider {
+        case "Codex":return ["codex://threads/","app://-/local/","app://-/threads/"].contains{value==$0+id}
+        case "Claude Code":return ["claude://claude.ai/code/","https://claude.ai/code/"].contains{value==$0+id}
+        default:return false
+        }
+    }
+
+    static func canvasSendButton(_ label: String) -> Bool {
+        let text = label.lowercased().trimmingCharacters(in:.whitespacesAndNewlines)
+        return ["发送","发送消息","发送提示","send","send message","send prompt"].contains { name in
+            text == name || [" (enter)"," (return)"," (↵)","（回车）"].contains { text == name + $0 }
         }
     }
 
@@ -25,7 +63,7 @@ enum AgentControls {
         if bundleID.lowercased() == "com.openai.codex" { return "Codex" }
         if bundleID.lowercased() == "com.openai.chat" { return "ChatGPT" }
         if bundleID == "cn.qwenwork.desktop.mac" { return "千问办公" }
-        if let source = agentName(name), ["DeepSeek Harness", "Cursor", "OpenCode", "Antigravity"].contains(source) { return source }
+        if let source = agentName(name, bundleID: bundleID) { return source }
         return title
     }
 
@@ -43,7 +81,7 @@ enum AgentControls {
         return (s.hasPrefix("问题 忽略 ") && s.hasSuffix(" 跳过 发送")) ||
                (s.hasPrefix("question dismiss ") && s.hasSuffix(" skip send"))
     }
-    static func state(labels:Set<String>,codex:Bool,inputForm:Bool,permissionDialog:Bool=false,questionCard:Bool=false,completeScan:Bool=false,office:Bool=false,workBuddy:Bool=false,agent:Bool=false,qwen:Bool=false,openCode:Bool=false,cursor:Bool=false,antigravity:Bool=false,chatGPT:Bool=false)->String? {
+    static func state(labels:Set<String>,codex:Bool,inputForm:Bool,permissionDialog:Bool=false,questionCard:Bool=false,completeScan:Bool=false,office:Bool=false,workBuddy:Bool=false,agent:Bool=false,qwen:Bool=false,openCode:Bool=false,cursor:Bool=false,antigravity:Bool=false,chatGPT:Bool=false,muse:Bool=false)->String? {
         if antigravity && labels.isSuperset(of:["copy debug info","retry"]) { return "failed" }
         if !labels.isDisjoint(with:["allow once","approve once","allow this time","允许一次","仅允许一次"]) || (permissionDialog && !labels.isDisjoint(with:["允许","allow","approve","批准"])){return "approval"}
         if cursor && labels.contains("skip") && !labels.isDisjoint(with:["collapse questionnaire","expand questionnaire"]) { return "input_required" }
@@ -52,11 +90,14 @@ enum AgentControls {
         if openCode && !labels.isDisjoint(with:["收起问题","展开问题","minimize question","restore question"]) { return "input_required" }
         if openCode && !labels.isDisjoint(with:["停止","stop"]) { return "running" }
         if agent {
+            if muse && labels.contains("仅本次允许") { return "approval" }
+            if muse && !labels.isDisjoint(with: ["submit response", "提交回复"]) { return "input_required" }
             if labels.contains("提问 等待回答") { return "input_required" }
             let decision = !labels.isDisjoint(with: ["approve", "allow", "accept", "run", "批准", "允许", "运行"])
             if decision && !labels.isDisjoint(with: ["reject", "deny", "skip command", "拒绝", "跳过命令"]) { return "approval" }
             if !labels.isDisjoint(with: ["submit answer", "submit answers", "提交答案", "提交回答"]) { return "input_required" }
             if !labels.isDisjoint(with: ["stop agent", "stop response", "stop streaming", "stop generating", "stop generation", "停止生成", "停止回复", "停止任务"]) { return "running" }
+            if muse && !labels.isDisjoint(with: ["stop", "stop task", "stop answering", "停止", "停止回答", "停止响应", "停止执行"]) { return "running" }
             if antigravity && labels.contains("cancel (⌃c)") { return "running" }
             if antigravity && completeScan && labels.contains("antigravity composer ready") { return "idle" }
             if cursor && completeScan && ["fork chat","copy message","start voice input"].allSatisfy(labels.contains) { return "idle" }
@@ -121,6 +162,31 @@ extension DesktopIO {
     func reveal(window: String) async throws { throw LinkError("设备无法切换桌面空间。") }
 }
 
+// A coalesced first packet can land outside the original Finder row before
+// AppKit starts its drag session. Preserve only the short initial trajectory.
+struct LiveDragPath {
+    let origin: CGPoint
+    private(set) var last: CGPoint
+    private var starting = true
+
+    init(_ point: CGPoint) { origin = point; last = point }
+
+    mutating func advance(to target: CGPoint) -> [CGPoint] {
+        defer { last = target }
+        guard starting else { return [target] }
+        let dx = target.x - last.x, dy = target.y - last.y
+        let length = hypot(dx,dy)
+        let distance = hypot(last.x-origin.x,last.y-origin.y)
+        if hypot(target.x-origin.x,target.y-origin.y) >= 9 { starting = false }
+        guard length > 3 else { return [target] }
+        var steps = [CGPoint]()
+        for offset: CGFloat in [3,6,9] where offset < length && distance + offset <= 9 {
+            steps.append(CGPoint(x:last.x + dx*offset/length,y:last.y + dy*offset/length))
+        }
+        return steps + [target]
+    }
+}
+
 @MainActor
 final class MacDesktop: DesktopIO {
     var inputEnabled: Bool { AXIsProcessTrusted() }
@@ -159,13 +225,20 @@ final class MacDesktop: DesktopIO {
         }
         return true
     }
+    private var liveDragPath:LiveDragPath?
+    private var rightDrag=false
+    private var previousMouseDown:(time:TimeInterval,point:CGPoint)?
+    private var clickCount:Int64=1
     private var dragTimeout:Task<Void,Never>?
     func releaseDrag() {
         guard let timeout=dragTimeout else{return}
         timeout.cancel()
         dragTimeout=nil
+        liveDragPath=nil
         if let point=CGEvent(source:nil)?.location {
-            CGEvent(mouseEventSource:nil,mouseType:.leftMouseUp,mouseCursorPosition:point,mouseButton:.left)?.post(tap:.cghidEventTap)
+            let up=CGEvent(mouseEventSource:nil,mouseType:rightDrag ? .rightMouseUp : .leftMouseUp,mouseCursorPosition:point,mouseButton:rightDrag ? .right : .left)
+            up?.setIntegerValueField(.mouseEventClickState,value:clickCount)
+            up?.post(tap:.cghidEventTap)
         }
     }
     private func renewDrag() {
@@ -215,15 +288,21 @@ final class MacDesktop: DesktopIO {
     }
 
     private func recentDisplay(_ id: CGDirectDisplayID, bounds: CGRect) -> SCDisplay? {
-        guard curtainWindows.isEmpty, .now < displayExpiry, CGDisplayIsActive(id) != 0,
+        guard curtainWindows.isEmpty, .now < displayExpiry, CGDisplayIsActive(id) > 0,
               CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay, CGDisplayBounds(id) == bounds else { return nil }
         return listedDisplays.first { $0.displayID == id && $0.frame == bounds }
     }
 
     private func displayID(_ key: String) throws -> CGDirectDisplayID {
-        if key == "$main-display" { return CGMainDisplayID() }
+        if key == "$main-display" {
+            #if SHARKODE_LID
+            return LidDesktop.mainScreen()
+            #else
+            return CGMainDisplayID()
+            #endif
+        }
         guard key.hasPrefix("$display-"), let id = UInt32(key.dropFirst(9)),
-              CGDisplayIsActive(id) != 0, CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay else {
+              CGDisplayIsActive(id) > 0, CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay else {
             throw LinkError("显示器已断开，请刷新窗口列表。")
         }
         return id
@@ -275,7 +354,7 @@ final class MacDesktop: DesktopIO {
         if owner.bundleIdentifier == "cn.qwenwork.desktop.mac" { return "千问办公" }
         if owner.bundleIdentifier == "com.openai.codex" { return "Codex" }
         if owner.bundleIdentifier == "com.work.pc.doubao" { return "豆包工作" }
-        return AgentControls.agentName(owner.applicationName) ?? owner.applicationName
+        return AgentControls.agentName(owner.applicationName, bundleID: owner.bundleIdentifier) ?? owner.applicationName
     }
     // Doubao Work renders its conversation inside a separate browser process.
     // Inspect the watched window locally and retain only the latest status.
@@ -321,7 +400,8 @@ final class MacDesktop: DesktopIO {
         let dynamicTitle = AgentControls.watchIdentityTitle(name: owner.applicationName, bundleID: owner.bundleIdentifier, title: "") != ""
         let workBuddy = owner.bundleIdentifier.lowercased() == "com.tencent.workbuddy.mac"
         let office = AgentControls.isOfficeClient(name: owner.applicationName, bundleID: owner.bundleIdentifier)
-        let agent = AgentControls.agentName(owner.applicationName) != nil
+        let source = AgentControls.agentName(owner.applicationName, bundleID: owner.bundleIdentifier)
+        let agent = source != nil
         let codex=owner.bundleIdentifier.lowercased()=="com.openai.codex"
         guard let row=info(wid),row[kCGWindowOwnerPID as String] as? pid_t == pid,
               (dynamicTitle || row[kCGWindowName as String] as? String == title) else{return nil}
@@ -390,7 +470,7 @@ final class MacDesktop: DesktopIO {
                 }
                 return nil
             }
-            return AgentControls.state(labels:labels,codex:codex,inputForm:qualifiedForm,permissionDialog:permissionButton,completeScan:i==queue.count && queue.count<2400,office:office,workBuddy:workBuddy,agent:agent,qwen:owner.bundleIdentifier == "cn.qwenwork.desktop.mac",openCode:AgentControls.agentName(owner.applicationName) == "OpenCode",cursor:owner.applicationName.lowercased()=="cursor",antigravity:AgentControls.agentName(owner.applicationName) == "Antigravity",chatGPT:owner.bundleIdentifier.lowercased()=="com.openai.chat")
+            return AgentControls.state(labels:labels,codex:codex,inputForm:qualifiedForm,permissionDialog:permissionButton,completeScan:i==queue.count && queue.count<2400,office:office,workBuddy:workBuddy,agent:agent,qwen:owner.bundleIdentifier == "cn.qwenwork.desktop.mac",openCode:AgentControls.agentName(owner.applicationName) == "OpenCode",cursor:owner.applicationName.lowercased()=="cursor",antigravity:AgentControls.agentName(owner.applicationName) == "Antigravity",chatGPT:owner.bundleIdentifier.lowercased()=="com.openai.chat",muse:source=="Muse")
 
         }.value
         if result == "awaiting_accessibility" {
@@ -436,7 +516,7 @@ final class MacDesktop: DesktopIO {
                 if let data = thumb.tiffRepresentation { icons[app.processID] = NSBitmapImageRep(data: data)?.representation(using: .png, properties: [:]) }
             }
             let title=window.title ?? ""
-            let eligible = !title.isEmpty && (["com.openai.codex","com.openai.chat","com.anthropic.claudefordesktop","com.kangfenmao.cherrystudio","com.microsoft.vscode"].contains(process.bundleIdentifier?.lowercased() ?? "") || AgentControls.isOfficeClient(name: app.applicationName, bundleID: app.bundleIdentifier) || AgentControls.agentName(app.applicationName) != nil || ["windsurf","trae","trae cn","openclaw","openwork","opencode","workbody"].contains(app.applicationName.lowercased()))
+            let eligible = !title.isEmpty && (["com.openai.codex","com.openai.chat","com.anthropic.claudefordesktop","com.kangfenmao.cherrystudio","com.microsoft.vscode"].contains(process.bundleIdentifier?.lowercased() ?? "") || AgentControls.isOfficeClient(name: app.applicationName, bundleID: app.bundleIdentifier) || AgentControls.agentName(app.applicationName, bundleID: app.bundleIdentifier) != nil || ["windsurf","trae","trae cn","openclaw","openwork","opencode","workbody"].contains(app.applicationName.lowercased()))
             if eligible && watchHandles[id]?.0 != title {
                 // Keep the same watch across Host relaunches, never across an AI process restart.
                 if let launched=process.launchDate {
@@ -475,7 +555,7 @@ final class MacDesktop: DesktopIO {
         remembered = remembered.filter { listed[$0.key] != nil }
         let displays = content.displays.compactMap { screen -> WindowTarget? in
             let id = screen.displayID
-            guard id != CGMainDisplayID(), CGDisplayIsActive(id) != 0, CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay else { return nil }
+            guard id != CGMainDisplayID(), CGDisplayIsActive(id) > 0, CGDisplayMirrorsDisplay(id) == kCGNullDirectDisplay else { return nil }
             let name = NSScreen.screens.first { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id }?.localizedName
             return WindowTarget(id: "$display-\(id)", app: name ?? "副屏", title: "\(screen.width) × \(screen.height)")
         }
@@ -497,6 +577,141 @@ final class MacDesktop: DesktopIO {
     private struct WindowMatchUnavailable:LocalizedError {
         var errorDescription:String? {"暂时无法确认要操作的窗口，请重新选择窗口。"}
     }
+    // Read only the selected document window. Never treat its labels as native agent RPCs.
+    // Only trust the native window document or its top-level accessibility web area.
+    // A link in the transcript, a window title or a matching project name is not an identity.
+    private func canvasDocument(_ window:AXUIElement,_ provider:String,_ id:String)->AXUIElement? {
+        func matches(_ value:Any?)->Bool {
+            let raw=(value as? URL)?.absoluteString ?? (value as? String ?? "")
+            return AgentControls.canvasDocument(raw,provider:provider,thread:id)
+        }
+        if matches(attribute(window,kAXDocumentAttribute)){return window}
+        var stack=[window], areas=[AXUIElement](),visited=0
+        while let item=stack.popLast(){
+            visited += 1
+            guard visited<=120 else{return nil}
+            let role=attribute(item,kAXRoleAttribute) as? String
+            if role=="AXWebArea" {areas.append(item);continue}
+            if role=="AXSheet" || role=="AXDialog" {return nil}
+            if let children=attribute(item,kAXChildrenAttribute) as? [AXUIElement]{stack+=children}
+        }
+        guard areas.count==1,matches(attribute(areas[0],kAXURLAttribute)) else{return nil}
+        return areas[0]
+    }
+
+    func canvasTargets(_ provider:String,_ id:String)->[WindowTarget] {
+        guard inputEnabled,AXIsProcessTrusted(),UUID(uuidString:id) != nil else{return []}
+        let bundles:Set<String>=provider=="Codex" ? ["com.openai.codex","com.openai.chat"] : ["com.anthropic.claudefordesktop"]
+        var matches=[WindowTarget]()
+        for (key,window) in listed {
+            guard let owner=window.owningApplication,bundles.contains(owner.bundleIdentifier.lowercased()) else{continue}
+            let app=AXUIElementCreateApplication(owner.processID)
+            AXUIElementSetMessagingTimeout(app,0.1)
+            guard let windows=attribute(app,kAXWindowsAttribute) as? [AXUIElement],
+                  let ax=windows.first(where:{number($0)==window.windowID}),
+                  canvasDocument(ax,provider,id) != nil else{continue}
+            matches.append(WindowTarget(id:key,app:owner.applicationName,title:window.title ?? ""))
+        }
+        return matches
+    }
+
+    func deliverCanvas(_ provider:String,_ id:String,_ text:String)throws->Bool {
+        let matches = canvasTargets(provider,id)
+        guard !matches.isEmpty else{return false}
+        guard matches.count==1 else{throw LinkError("多个窗口打开了同一会话，请保留一个后再发送。")}
+        _ = try canvasText(matches[0],message:text,binding:(provider,id))
+        return true
+    }
+
+    func canvasText(_ target:WindowTarget, message:String?, binding:(String,String)?=nil) throws -> String {
+        guard inputEnabled, let window = listed[target.id], let owner = window.owningApplication,
+              owner.applicationName == target.app, (window.title ?? "") == target.title,
+              let row = info(window.windowID), row[kCGWindowOwnerPID as String] as? pid_t == owner.processID,
+              (row[kCGWindowName as String] as? String ?? "") == target.title else {
+            throw LinkError("窗口已切换，请刷新对话列表后重新选择。")
+        }
+        let application = AXUIElementCreateApplication(owner.processID)
+        AXUIElementSetMessagingTimeout(application,0.10)
+        _ = AXUIElementSetAttributeValue(application,"AXManualAccessibility" as CFString,kCFBooleanTrue)
+        guard let element = (attribute(application,kAXWindowsAttribute) as? [AXUIElement])?.first(where:{number($0) == window.windowID}) else {
+            throw LinkError("未能读取此窗口的文字，请在 Core 中查看。")
+        }
+        let agent = AgentControls.agentName(owner.applicationName,bundleID:owner.bundleIdentifier)
+        func isSend(_ button: AXUIElement) -> Bool {
+            let text = [kAXTitleAttribute,kAXDescriptionAttribute,kAXHelpAttribute].compactMap {
+                attribute(button,$0) as? String
+            }.first { !$0.isEmpty } ?? ""
+            return AgentControls.canvasSendButton(text)
+        }
+        func boundRoot()->AXUIElement? {
+            guard let (provider,id)=binding else{return element}
+            return canvasDocument(element,provider,id)
+        }
+        guard let scope=boundRoot() else{throw LinkError("电脑已切换会话，草稿已保留。")}
+        func stillBound()->Bool {
+            guard inputEnabled,let now=boundRoot() else{return false}
+            return CFEqual(now,scope)
+        }
+        var stack = [scope], labels = [String](), boxes = [AXUIElement](), buttons = [AXUIElement]()
+        let end = ProcessInfo.processInfo.systemUptime + 0.50
+        var visited = 0
+        while let item = stack.popLast() {
+            visited += 1
+            if visited > 1600 || ProcessInfo.processInfo.systemUptime > end { break }
+            let role = attribute(item,kAXRoleAttribute) as? String ?? ""
+            if role == "AXStaticText" {
+                if let label = attribute(item,kAXValueAttribute) as? String, !label.isEmpty, label != labels.last {
+                    labels.append(String(label.prefix(3000)))
+                }
+                continue
+            }
+            if ["AXTextArea","AXTextField","AXComboBox","AXSecureTextField"].contains(role) {
+                if message != nil, role == "AXTextArea" || role == "AXTextField",
+                   attribute(item,kAXEnabledAttribute) as? Bool != false,
+                   !["AXSecureTextField","AXSearchField"].contains(attribute(item,kAXSubroleAttribute) as? String ?? ""),
+                   !["password","search"].contains(attribute(item,"AXDOMInputType") as? String ?? "") {
+                    let hints = [kAXPlaceholderValueAttribute,kAXDescriptionAttribute,kAXTitleAttribute,"AXDOMIdentifier"].compactMap {
+                        attribute(item,$0) as? String
+                    }.filter { !$0.isEmpty }
+                    let structural = (agent == "Antigravity" && agentMessageInput(item))
+                        || ((agent == "Cursor" || codeClient(owner.processID)) && isCodeComposer(item))
+                        || (agent != nil && chatEditor(item))
+                    if (role == "AXTextArea" || structural),
+                       AgentControls.canvasComposer(hints.joined(separator:" "),agent:agent,structural:structural) {
+                        boxes.append(item)
+                    }
+                }
+                continue
+            }
+            if role == "AXButton" {
+                if message != nil && isSend(item) { buttons.append(item) }
+                continue
+            }
+            if ["AXToolbar","AXMenuBar","AXSheet","AXDialog","AXMenu"].contains(role) { continue }
+            if let items = attribute(item,kAXChildrenAttribute) as? [AXUIElement] {
+                if message != nil && items.count>400 {throw LinkError("窗口控件过多，未发送。")}
+                stack.append(contentsOf:items.prefix(400).reversed())
+            }
+        }
+        if let message {
+            guard stack.isEmpty, visited <= 1600, ProcessInfo.processInfo.systemUptime <= end,
+                  boxes.count == 1, buttons.count == 1, !message.isEmpty, message.utf8.count <= 12000,
+                  stillBound(),attribute(boxes[0],kAXValueAttribute) as? String == "",
+                  attribute(element,kAXTitleAttribute) as? String == target.title,
+                  AXUIElementSetAttributeValue(boxes[0],kAXValueAttribute as CFString,message as CFString) == .success else {
+                throw LinkError("没有找到唯一的空消息框与发送按钮，请切换 Core 核对。")
+            }
+            guard attribute(boxes[0],kAXValueAttribute) as? String == message,
+                  attribute(element,kAXTitleAttribute) as? String == target.title,
+                  stillBound(),isSend(buttons[0]), attribute(buttons[0],kAXEnabledAttribute) as? Bool == true,
+                  AXUIElementPerformAction(buttons[0],kAXPressAction as CFString) == .success else {
+                throw LinkError("未核实发送结果，文字可能仍在电脑输入框，请在 Core 核对。")
+            }
+        }
+        let bytes = labels.joined(separator:"\n").utf8.suffix(14000)
+        return String(decoding:bytes,as:UTF8.self)
+    }
+
     private func matchingWindows(_ window: SCWindow, in elements: [AXUIElement]) -> [AXUIElement] {
         let numbered=elements.filter { number($0)==window.windowID }
         if !numbered.isEmpty {return numbered}
@@ -620,16 +835,22 @@ final class MacDesktop: DesktopIO {
 
     private func retireCapture() {
         captureRevision &+= 1
-        openingStream?.cancelOpening()
+        let opening = openingStream
+        opening?.cancelOpening()
         openingStream = nil
         releaseReading?.cancel()
         releaseReading = nil
         streamDisplay = nil
-        if let old = readingStream {
-            old.cancelOpening()
+        let old = readingStream
+        old?.cancelOpening()
+        readingStream = nil
+        if opening != nil || old != nil {
             let prior = stoppingReading
-            stoppingReading = Task { await prior?.value; await old.stop() }
-            readingStream = nil
+            stoppingReading = Task {
+                await prior?.value
+                if let opening { await opening.stop() }
+                if let old, old !== opening { await old.stop() }
+            }
         }
     }
 
@@ -714,7 +935,7 @@ final class MacDesktop: DesktopIO {
         // the only invalidation was replacing the display exclusion filter.
         let curtain = curtainRevision, sharing = sharingRevision
         do {
-            return try await captureFrames(window:id, after:after, video:video)
+            return try await readDuringHandoff(id:id, after:after, video:video)
         } catch {
             let changes = curtainRevision &- curtain
             guard changes > 0, sharingRevision &- sharing == changes, !Task.isCancelled,
@@ -722,6 +943,58 @@ final class MacDesktop: DesktopIO {
             // Start the replacement encoder from a fresh independent frame.
             return try await captureFrames(window:id, after:0, video:true)
         }
+    }
+
+    private func readDuringHandoff(id: String, after: Double, video: Bool) async throws -> [(DesktopFrame, FrameContext)] {
+        #if SHARKODE_LID
+        if id == "$main-display", video, LidDesktop.sharing, LidDesktop.enabled {
+            let sharing = sharingRevision
+            for attempt in 0...6 {
+                do { return try await captureFrames(window:id, after:attempt == 0 ? after : 0, video:true) }
+                catch {
+                    guard !Task.isCancelled, sharingRevision == sharing, LidDesktop.sharing, LidDesktop.enabled,
+                          !(error is CancellationError), attempt < 6 else { throw error }
+                    _ = LidDesktop.refresh(nativeFailed: attempt > 0 && CGPreflightScreenCaptureAccess())
+                    guard LidDesktop.transitioning else { throw error }
+                    listedDisplays.removeAll()
+                    cachedDisplay = nil
+                    let revision = captureRevision
+                    try await Task.sleep(for:.milliseconds(240))
+                    guard sharing == sharingRevision, revision == captureRevision, LidDesktop.sharing, LidDesktop.enabled else { throw CancellationError() }
+                }
+            }
+        }
+        #endif
+        return try await captureFrames(window:id, after:after, video:video)
+    }
+
+    private var shapeReadAt = -Double.infinity
+    private var lastShape = "arrow"
+    private func pointerSample(_ bounds: CGRect, _ window: CGWindowID?) -> PointerSample {
+        guard let p = CGEvent(source:nil)?.location, bounds.contains(p) else {return PointerSample()}
+        if let window, NSWindow.windowNumber(at:NSPoint(x:p.x,y:CGDisplayBounds(CGMainDisplayID()).maxY-p.y),
+                                            belowWindowWithWindowNumber:0) != Int(window) {return PointerSample()}
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - shapeReadAt >= 0.08 {
+            shapeReadAt = now
+            lastShape = "arrow"
+            if let c = NSCursor.currentSystem {
+                // currentSystem returns a copy, not the NSCursor singleton.
+                // Match system geometry without transmitting app-defined bitmap data.
+                func matches(_ template: NSCursor) -> Bool {
+                    c.hotSpot == template.hotSpot && c.image.size == template.image.size
+                }
+                if matches(.iBeam) {lastShape = "text"}
+                else if matches(.pointingHand) {lastShape = "hand"}
+                else if matches(.resizeLeftRight) {lastShape = "horizontal"}
+                else if matches(.resizeUpDown) {lastShape = "vertical"}
+                else if matches(.crosshair) {lastShape = "cross"}
+                else if matches(.closedHand) || matches(.openHand) {lastShape = "grab"}
+            }
+        }
+        return PointerSample(x:min(1,(p.x-bounds.minX)/max(1,bounds.width-1)),
+                             y:min(1,(p.y-bounds.minY)/max(1,bounds.height-1)),
+                             shape:lastShape)
     }
 
     private func captureFrames(window id: String, after: Double, video: Bool) async throws -> [(DesktopFrame, FrameContext)] {
@@ -745,8 +1018,9 @@ final class MacDesktop: DesktopIO {
                 retireCapture()
                 return []
             }
+            let cursor = stream.localPointer && !samples.isEmpty ? pointerSample(current.bounds, nil) : nil
             return samples.map { sample in
-                (DesktopFrame(id:sample.id,jpeg:Data(),target:current.target,avcParameterSets:sample.headers,avcPayload:sample.bytes,sampledAt:sample.time),FrameContext(display:current.display,bounds:current.bounds,pid:current.pid,window:current.window,target:current.target,captured:sample.time))
+                (DesktopFrame(pointer:cursor,id:sample.id,jpeg:Data(),target:current.target,avcParameterSets:sample.headers,avcPayload:sample.bytes,sampledAt:sample.time),FrameContext(display:current.display,bounds:current.bounds,pid:current.pid,window:current.window,target:current.target,captured:sample.time))
             }
         }
         if listed[id] == nil { _ = try await windows() }
@@ -782,17 +1056,18 @@ final class MacDesktop: DesktopIO {
             return [(DesktopFrame(id: UUID(), jpeg: jpeg, target: context.target, sampledAt: context.captured), context)]
         }
         let target = title.isEmpty ? app.applicationName : title
+        let cursor = video && stream.localPointer && !samples.isEmpty ? pointerSample(bounds,window.windowID) : nil
         return samples.map { sample in
             let context = FrameContext(display: CGMainDisplayID(), bounds: bounds, pid: app.processID, window: window.windowID,
                                        target: target, captured: sample.time, pinned: id, windowTitle: title)
-            let frame = DesktopFrame(id: sample.id, jpeg: video ? Data() : sample.bytes, target: target,
+            let frame = DesktopFrame(pointer:cursor,id: sample.id, jpeg: video ? Data() : sample.bytes, target: target,
                                      avcParameterSets: sample.headers, avcPayload: video ? sample.bytes : nil, sampledAt: sample.time)
             return (frame, context)
         }
     }
 
     func capture() async throws -> (Data, FrameContext) {
-        try await captureDisplay(CGMainDisplayID())
+        try await captureDisplay(displayID("$main-display"))
     }
 
     private func captureDisplay(_ id: CGDirectDisplayID) async throws -> (Data, FrameContext) {
@@ -1044,6 +1319,7 @@ final class MacDesktop: DesktopIO {
         guard let value = attribute(app, kAXFocusedWindowAttribute), CFGetTypeID(value) == AXUIElementGetTypeID() else { throw LinkError("应用没有提供可定位的窗口，请在画面中点选输入位置。") }
         let window = value as! AXUIElement
         let bundle = NSRunningApplication(processIdentifier: frame.pid)?.bundleIdentifier?.lowercased() ?? ""
+        let muse = AgentControls.isMuse(bundle)
         let codingClient = ["com.openai.codex", "com.openai.chat", "com.anthropic.claudefordesktop", "com.todesktop.230313mzl4w4u92", "com.microsoft.vscode"].contains(bundle)
         let agent = isAntigravity(frame.pid)
         func editable(_ item: AXUIElement) -> Bool {
@@ -1070,7 +1346,9 @@ final class MacDesktop: DesktopIO {
             let labels = [kAXPlaceholderValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXIdentifierAttribute, "AXDOMIdentifier"]
                 .compactMap { attribute(item, $0) as? String }.joined(separator: " ").lowercased()
             let classes = attribute(item, "AXDOMClassList") as? [String] ?? []
-            if codingClient && classes.contains(where: { $0.lowercased() == "prosemirror" }) { return true }
+            let richText = classes.contains(where: { $0.lowercased() == "prosemirror" })
+            if muse { return AgentControls.museComposer(labels, richText: richText) }
+            if codingClient && richText { return true }
             // Distinguish chat instructions from sidebar search and browser chrome.
             if attribute(item,kAXRoleAttribute) as? String == kAXTextAreaRole && inWebDocument(item) {
                 let hints = ["描述你想要构建的内容", "describe what you want to build", "message assistant", "enter to send"]
@@ -1086,7 +1364,7 @@ final class MacDesktop: DesktopIO {
            [kAXTextFieldRole,kAXTextAreaRole,kAXComboBoxRole].contains(attribute(current,kAXRoleAttribute) as? String ?? "") {
             throw LinkError("请先点选 Antigravity 当前对话的消息框。")
         }
-        let saved = agent ? nil : frame.pinned.flatMap { remembered[$0] }
+        let saved = (agent || muse) ? nil : frame.pinned.flatMap { remembered[$0] }
         let chosen: AXUIElement
         if let saved, belongs(saved), editable(saved) { chosen = saved }
         else if let currentEditable, isComposer(currentEditable) { chosen = currentEditable }
@@ -1109,7 +1387,7 @@ final class MacDesktop: DesktopIO {
                    let items = children as? [AXUIElement] { stack.append(contentsOf: items) }
             }
             if composers.count == 1, stack.isEmpty { chosen = composers[0] }
-            else if codeClient(frame.pid) && composers.isEmpty { throw LinkError("请点选当前对话的消息框。") }
+            else if (codeClient(frame.pid) || (muse && !candidates.isEmpty)) && composers.isEmpty { throw LinkError("请点选当前对话的消息框。") }
             else if let currentEditable, candidates.count == 1, composers.isEmpty, stack.isEmpty { chosen = currentEditable }
             else if candidates.count == 1, stack.isEmpty { chosen = candidates[0] }
             else if candidates.isEmpty {
@@ -1420,7 +1698,7 @@ final class MacDesktop: DesktopIO {
     }
     func perform(_ gesture: Gesture, on frame: FrameContext) async throws {
         guard inputEnabled else { throw LinkError("请在 Mac 的辅助功能中允许 Sharkode 控制电脑。") }
-        if frame.pinned == nil, CGDisplayIsActive(frame.display) == 0 || frame.bounds != CGDisplayBounds(frame.display) {
+        if frame.pinned == nil, CGDisplayIsActive(frame.display) <= 0 || frame.bounds != CGDisplayBounds(frame.display) {
             releaseDrag()
             throw LinkError("显示器已变化，请刷新画面。")
         }
@@ -1436,9 +1714,11 @@ final class MacDesktop: DesktopIO {
             _=refreshCommand(id)
             return
         }
-        if case .padRelative(let kind,let dx,let dy)=gesture {
+        if case .padRelative(let phase,let dx,let dy)=gesture {
+            let absolute = phase == "rightDownTo" || phase == "dragDownTo" || phase == "dragMoveTo"
+            let kind = absolute ? String(phase.dropLast(2)) : phase
             guard dx.isFinite,dy.isFinite,abs(dx)<=2048,abs(dy)<=2048,
-                  let pointer=CGEvent(source:nil)?.location else {throw LinkError("触摸板参数无效。")}
+                  var pointer=CGEvent(source:nil)?.location else {throw LinkError("触摸板参数无效。")}
             if kind=="dragUp" {releaseDrag();return}
             let bounds:CGRect
             if let window=frame.window,frame.pinned != nil {
@@ -1446,22 +1726,48 @@ final class MacDesktop: DesktopIO {
                 guard live.0.size==frame.bounds.size,live.1==frame.windowTitle else {throw LinkError("窗口已变化，请刷新画面。")}
                 bounds=live.0
             } else {bounds=frame.bounds}
+            if absolute { pointer = try location(dx,dy,bounds) }
             let x=(pointer.x-bounds.minX)/max(1,bounds.width-1), y=(pointer.y-bounds.minY)/max(1,bounds.height-1)
-            let ex=min(1,max(0,x+dx)),ey=min(1,max(0,y+dy))
-            if kind=="dragDown" {
+            let ex=absolute ? dx : min(1,max(0,x+dx)),ey=absolute ? dy : min(1,max(0,y+dy))
+            if kind=="dragDown" || kind=="rightDown" {
                 releaseDrag()
                 guard bounds.contains(pointer) else {throw LinkError("请先将指针移入目标窗口。")}
                 try await verifyPoint(pointer,frame:frame)
-                guard let down=CGEvent(mouseEventSource:nil,mouseType:.leftMouseDown,mouseCursorPosition:pointer,mouseButton:.left) else {throw LinkError("无法按下鼠标。")}
+                rightDrag = kind=="rightDown"
+                guard let down=CGEvent(mouseEventSource:nil,mouseType:rightDrag ? .rightMouseDown : .leftMouseDown,mouseCursorPosition:pointer,mouseButton:rightDrag ? .right : .left) else {throw LinkError("无法按下鼠标。")}
+                let now=ProcessInfo.processInfo.systemUptime
+                clickCount=1
+                if !rightDrag,let last=previousMouseDown,now-last.time <= NSEvent.doubleClickInterval,
+                   hypot(pointer.x-last.point.x,pointer.y-last.point.y)<4 {clickCount=2}
+                previousMouseDown = rightDrag || clickCount==2 ? nil : (now,pointer)
+                down.setIntegerValueField(.mouseEventClickState,value:clickCount)
+                liveDragPath = LiveDragPath(pointer)
                 down.post(tap:.cghidEventTap)
                 renewDrag()
                 return
             }
             if kind=="dragMove" {
                 guard dragTimeout != nil else{return}
-                if dx != 0 || dy != 0 {
+                if absolute || dx != 0 || dy != 0 {
+                    previousMouseDown=nil
                     let point=try location(ex,ey,bounds)
-                    CGEvent(mouseEventSource:nil,mouseType:.leftMouseDragged,mouseCursorPosition:point,mouseButton:.left)?.post(tap:.cghidEventTap)
+                    guard var path=liveDragPath else { return }
+                    var previous=path.last
+                    let steps=rightDrag ? [point] : path.advance(to:point)
+                    liveDragPath=rightDrag ? LiveDragPath(point) : path
+                    for (index,step) in steps.enumerated() {
+                        if index > 0 { try await Task.sleep(for:.milliseconds(8)) }
+                        guard dragTimeout != nil else { return }
+                        guard let move=CGEvent(mouseEventSource:nil,mouseType:rightDrag ? .rightMouseDragged : .leftMouseDragged,mouseCursorPosition:step,mouseButton:rightDrag ? .right : .left) else {
+                            releaseDrag()
+                            throw LinkError("无法生成拖动事件。")
+                        }
+                        move.setIntegerValueField(.mouseEventDeltaX,value:Int64(step.x.rounded()-previous.x.rounded()))
+                        move.setIntegerValueField(.mouseEventDeltaY,value:Int64(step.y.rounded()-previous.y.rounded()))
+                        move.setIntegerValueField(.mouseEventClickState,value:clickCount)
+                        move.post(tap:.cghidEventTap)
+                        previous=step
+                    }
                 }
                 renewDrag()
                 return
@@ -1523,7 +1829,7 @@ final class MacDesktop: DesktopIO {
         if frame.pinned != nil,let id=frame.window {
             let xy:(Double,Double)?
             switch gesture {
-            case .click(let x,let y),.secondaryClick(let x,let y),.padDouble(let x,let y),.padWheel(let x,let y,_,_),.scrollPixels(let x,let y,_),.scroll(let x,let y,_),.scrollToBottom(let x,let y):xy=(x,y)
+            case .click(let x,let y),.secondaryClick(let x,let y),.padDouble(let x,let y),.padWheel(let x,let y,_,_),.scrollPixels(let x,let y,_),.scroll(let x,let y,_):xy=(x,y)
             default:xy=nil
             }
             if let xy {
@@ -1716,39 +2022,6 @@ final class MacDesktop: DesktopIO {
             guard frame.pinned == nil || (hitBounds != nil && NSWorkspace.shared.frontmostApplication?.processIdentifier == frame.pid) || context().window == frame.window else {throw LinkError("当前窗口已切换。")}
             guard distance != 0 else {return}
             try postScroll(at:point,frame:frame,bounds:bounds,amount:distance,pixels:true)
-        case .scrollToBottom(let x, let y):
-            guard frame.pinned != nil, let windowID = frame.window else { throw LinkError("请先选择对话所在的窗口。") }
-            let point = try location(x, y, bounds)
-            try await verifyPoint(point, frame: frame)
-            try Task.checkCancellation()
-            let app = AXUIElementCreateApplication(frame.pid)
-            AXUIElementSetMessagingTimeout(app, 0.15)
-            var hit: AXUIElement?
-            AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit)
-            let owner = attribute(app, kAXFocusedWindowAttribute)
-            let deadline = ProcessInfo.processInfo.systemUptime + 0.5
-            for _ in 0..<32 {
-                guard ProcessInfo.processInfo.systemUptime < deadline, let item = hit, let owner,
-                      attribute(item, kAXWindowAttribute).map({ CFEqual($0, owner) }) == true else { break }
-                if let bar = attribute(item, kAXVerticalScrollBarAttribute), CFGetTypeID(bar) == AXUIElementGetTypeID() {
-                    let element = bar as! AXUIElement
-                    let end = attribute(element, kAXMaxValueAttribute) ?? NSNumber(value: 1)
-                    if AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, end) == .success { return }
-                }
-                guard let parent = attribute(item, kAXParentAttribute), CFGetTypeID(parent) == AXUIElementGetTypeID() else { break }
-                hit = (parent as! AXUIElement)
-            }
-            // Some Electron views draw the scrollbar themselves. Route a long wheel
-            // event through the same hit-tested point without changing keyboard focus.
-            guard let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
-                                      wheel1: -800_000, wheel2: 0, wheel3: 0) else { throw LinkError("无法滚动此区域。") }
-            guard context().window == windowID, try geometry(windowID, pid: frame.pid).0 == bounds else {
-                throw LinkError("窗口位置已变化，请在新画面上重试。")
-            }
-            try await verifyPoint(point, frame: frame)
-            try Task.checkCancellation()
-            wheel.location = point
-            wheel.post(tap: .cghidEventTap)
         case .type(let text, let enter):
             let now=context()
             guard frame.pid > 0, now.pid == frame.pid, now.window == frame.window else { throw LinkError("前台窗口已切换，请确认画面后再发送。") }
@@ -1912,8 +2185,8 @@ struct DirectVideoBudget {
     private var lastRefresh = -Double.infinity
     private var changed = -Double.infinity
     private var current: Int?
-    mutating func rate(compact: Bool, refresh: Bool, now: Double, manualRate:Int?=nil, oversized:Bool=false) -> Int? {
-        let maximum = manualRate ?? (compact ? 1_650_000 : 4_000_000)
+    mutating func rate(compact: Bool, refresh: Bool, now: Double, manualRate:Int?=nil, oversized:Bool=false, weak:Bool=false) -> Int? {
+        let maximum = manualRate ?? (weak ? 950_000 : compact ? 1_650_000 : 4_000_000)
         let minimum = manualRate == nil ? (compact ? 700_000 : 1_800_000) : 4_000_000
         if oversized {
             current=max(minimum,(current ?? maximum)/2)
@@ -2071,7 +2344,9 @@ private final class ReadingStream: NSObject, SCStreamOutput {
         return (bounds, title)
     }
     let title: String
+    let localPointer = PeerCapture.localPointer
     let quality = PeerCapture.quality
+    let weakDirect = PeerCapture.weakDirect
     let paceVideo = PeerCapture.paceVideo
     let prioritizeFrames = PeerCapture.prioritizeFrames
     let compactVideo = PeerCapture.compactVideo
@@ -2082,12 +2357,18 @@ private final class ReadingStream: NSObject, SCStreamOutput {
     let detailed = PeerCapture.detailed
     let video: Bool
     func matches(_ id: String, video: Bool) -> Bool {
-        self.id == id && self.video == video && detailed == PeerCapture.detailed &&
+        self.id == id && self.video == video && localPointer == PeerCapture.localPointer && detailed == PeerCapture.detailed &&
         relayed == (PeerCapture.relayBitrate != nil) && mediaTrack == PeerCapture.mediaTrack &&
-        prioritizeFrames == PeerCapture.prioritizeFrames && paceVideo == PeerCapture.paceVideo &&
+        weakDirect == PeerCapture.weakDirect && prioritizeFrames == PeerCapture.prioritizeFrames && paceVideo == PeerCapture.paceVideo &&
         compactVideo == PeerCapture.compactVideo && quality == PeerCapture.quality
     }
+    private final class SendableCodecBox: @unchecked Sendable {
+        let session: VTCompressionSession
+        init(_ session: VTCompressionSession) { self.session = session }
+    }
     private let codec: VTCompressionSession?
+    private let codecLock = NSLock()
+    private var codecInvalidated = false
     private let stream: SCStream
     private let captureQueue = DispatchQueue(label:"Sharkode.reading.frames", qos:.userInitiated)
     private let sourceFilter: SCContentFilter
@@ -2118,6 +2399,7 @@ private final class ReadingStream: NSObject, SCStreamOutput {
     private var refreshRequested=false
     private var lastKeyframe = -Double.infinity
     private var appliedRate: Int?
+    private var pendingRate: Int?
     private var directBudget = DirectVideoBudget()
 
     init(id: String, filter: SCContentFilter, bounds: CGRect, title: String, video: Bool) throws {
@@ -2136,18 +2418,20 @@ private final class ReadingStream: NSObject, SCStreamOutput {
         let compactVideo = PeerCapture.compactVideo
         // A direct viewer may ask for fewer pixels without lowering capture cadence.
         let fast = video && PeerCapture.prioritizeFrames
-        let fps = fast ? 60 : compactVideo ? (PeerCapture.paceVideo ? 30 : 45) : min(120, max(60, displays.max(by: { $0.0 < $1.0 })?.1 ?? 60))
+        let weakDirect = PeerCapture.weakDirect
+        let fps = weakDirect ? 30 : fast ? 60 : compactVideo ? (PeerCapture.paceVideo ? 30 : 45) : min(120, max(60, displays.max(by: { $0.0 < $1.0 })?.1 ?? 60))
         targetFPS = Int32(fps)
         let config = SCStreamConfiguration()
         let mode = PeerCapture.quality
         historyLimit=CaptureFrameBudget.history(video:video,mediaTrack:PeerCapture.mediaTrack,
             highQuality:mode == .original || mode == .hd,detailed:PeerCapture.detailed)
-        let edge:CGFloat = fast ? (compactVideo ? 960 : 1280) : mode == .original ? CGFloat(WindowVideoSample.maxEdge) : mode == .hd ? 2560 : compactVideo ? 1280 : PeerCapture.detailed ? 2560 : 1920
+        let edge:CGFloat = weakDirect ? 960 : fast ? (compactVideo ? 960 : 1280) : mode == .original ? CGFloat(WindowVideoSample.maxEdge) : mode == .hd ? 2560 : compactVideo ? 1280 : PeerCapture.detailed ? 2560 : 1920
         let scale = min(CGFloat(filter.pointPixelScale), (video ? edge : 1200) / max(bounds.width, bounds.height))
         config.width = max(2, Int(bounds.width * scale) / 2 * 2)
         config.height = max(2, Int(bounds.height * scale) / 2 * 2)
         config.ignoreShadowsSingleWindow = true
         config.ignoreGlobalClipSingleWindow = true
+        config.showsCursor = !(video && PeerCapture.localPointer)
         config.minimumFrameInterval = CMTime(value: 1, timescale: video ? targetFPS : 24)
         config.pixelFormat = video ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_32BGRA
         // Keep SDR conversion stable when WindowServer adds/removes the opaque panels.
@@ -2175,8 +2459,8 @@ private final class ReadingStream: NSObject, SCStreamOutput {
                 }
                 var properties: [CFString: Any] = [kVTCompressionPropertyKey_RealTime: true, kVTCompressionPropertyKey_AllowFrameReordering: false,
                     kVTCompressionPropertyKey_ProfileLevel: lowLatency && !PeerCapture.mediaTrack ? kVTProfileLevel_H264_ConstrainedHigh_AutoLevel : kVTProfileLevel_H264_Main_AutoLevel,
-                    kVTCompressionPropertyKey_ExpectedFrameRate: fps, kVTCompressionPropertyKey_AverageBitRate: fast ? (compactVideo ? 2_200_000 : 3_500_000) : mode == .original ? 16_000_000 : mode == .hd ? 8_000_000 : compactVideo ? 1_650_000 : PeerCapture.detailed ? 8_000_000 : 4_000_000]
-                if compactVideo && !fast { properties[kVTCompressionPropertyKey_DataRateLimits] = [300_000,1] }
+                    kVTCompressionPropertyKey_ExpectedFrameRate: fps, kVTCompressionPropertyKey_AverageBitRate: weakDirect ? 950_000 : fast ? (compactVideo ? 2_200_000 : 3_500_000) : mode == .original ? 16_000_000 : mode == .hd ? 8_000_000 : compactVideo ? 1_650_000 : PeerCapture.detailed ? 8_000_000 : 4_000_000]
+                if compactVideo && !fast { properties[kVTCompressionPropertyKey_DataRateLimits] = [weakDirect ? 190_000 : 300_000,1] }
                 guard VTSessionSetProperties(session, propertyDictionary: properties as CFDictionary) == noErr else {
                     VTCompressionSessionInvalidate(session)
                     return nil
@@ -2204,7 +2488,61 @@ private final class ReadingStream: NSObject, SCStreamOutput {
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue:captureQueue)
     }
 
-    deinit { if let codec { VTCompressionSessionInvalidate(codec) } }
+    deinit {
+        guard let codec else { return }
+        let shouldInvalidate = codecLock.withLock { () -> Bool in
+            guard !codecInvalidated else { return false }
+            codecInvalidated = true
+            return true
+        }
+        if shouldInvalidate {
+            VTCompressionSessionInvalidate(codec)
+        }
+    }
+
+    private enum CodecAccess {
+        case none
+        case active(VTCompressionSession)
+        case invalidated
+    }
+
+    // Coalesce video budget changes while capture is busy. A failed write
+    // remains eligible for retry even when the budget itself hasn't changed.
+    private func requestBitrate(_ rate: Int) {
+        guard codec != nil else { return }
+        let enqueue = codecLock.withLock { () -> Bool in
+            guard !codecInvalidated else { return false }
+            if pendingRate != nil { pendingRate = rate; return false }
+            guard appliedRate != rate else { return false }
+            pendingRate = rate
+            return true
+        }
+        guard enqueue else { return }
+        captureQueue.async(execute: DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let latest = self.codecLock.withLock { () -> Int? in
+                defer { self.pendingRate = nil }
+                guard !self.codecInvalidated, self.pendingRate != self.appliedRate else { return nil }
+                self.appliedRate = nil
+                return self.pendingRate
+            }
+            if let latest { self.applyBitrateOnCaptureQueue(latest) }
+        })
+    }
+
+    private func accessCodecOnCaptureQueue() -> CodecAccess {
+        guard let codec else { return .none }
+        return codecLock.withLock { codecInvalidated ? .invalidated : .active(codec) }
+    }
+
+    private func applyBitrateOnCaptureQueue(_ rate: Int) {
+        guard case .active(let codec) = accessCodecOnCaptureQueue() else { return }
+        guard VTSessionSetProperty(codec, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: rate)) == noErr else { return }
+        let limits = [idleDirect ? VideoPictureGate.burstBytes(rate) : rate / 5, 1] as CFArray
+        if VTSessionSetProperty(codec, key: kVTCompressionPropertyKey_DataRateLimits, value: limits) == noErr {
+            codecLock.withLock { appliedRate = rate }
+        }
+    }
 
     @MainActor func expired(after time:Double) -> Bool {
         hasVideo && ProcessInfo.processInfo.systemUptime - time > (activating == nil ? 2 : 6)
@@ -2364,6 +2702,26 @@ private final class ReadingStream: NSObject, SCStreamOutput {
         await activating?.value
         try? stream.removeStreamOutput(self, type: .screen)
         try? await stream.stopCapture()
+        let box: SendableCodecBox? = await withCheckedContinuation { continuation in
+            captureQueue.async(execute: DispatchWorkItem { [weak self] in
+                guard let self, let codec = self.codec else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let claimed = self.codecLock.withLock { () -> Bool in
+                    guard !self.codecInvalidated else { return false }
+                    self.codecInvalidated = true
+                    return true
+                }
+                continuation.resume(returning: claimed ? SendableCodecBox(codec) : nil)
+            })
+        }
+        if let box {
+            await Task.detached(priority: .utility) {
+                VTCompressionSessionCompleteFrames(box.session, untilPresentationTimeStamp: .invalid)
+                VTCompressionSessionInvalidate(box.session)
+            }.value
+        }
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -2396,7 +2754,12 @@ private final class ReadingStream: NSObject, SCStreamOutput {
 
     private func consume(_ sample: CMSampleBuffer, _ buffer: CVPixelBuffer) {
         let now = ProcessInfo.processInfo.systemUptime
-        if let codec {
+        switch accessCodecOnCaptureQueue() {
+        case .invalidated:
+            return
+        case .none:
+            break
+        case .active(let codec):
             // A nominal 60 Hz display can deliver just before the 1/60 boundary.
             // Sample with headroom, then cap by capture PTS (not callback arrival).
             let pts=sample.presentationTimeStamp.seconds
@@ -2519,15 +2882,9 @@ private final class ReadingStream: NSObject, SCStreamOutput {
         if (mediaTrack && !detailed) || quality == .original || quality == .hd {
             let target:Int? = quality == .original ? 16_000_000 : quality == .hd ? 8_000_000 : nil
             budget = directBudget.rate(compact:compactVideo, refresh:PeerCapture.refreshVideo || oversized,
-                                       now:ProcessInfo.processInfo.systemUptime,manualRate:target,oversized:oversized)
+                                       now:ProcessInfo.processInfo.systemUptime,manualRate:target,oversized:oversized,weak:weakDirect)
         }
-        if let codec, let rate = budget, appliedRate != rate {
-            if VTSessionSetProperty(codec,key:kVTCompressionPropertyKey_AverageBitRate,value:NSNumber(value:rate)) == noErr {
-                appliedRate = rate
-                let limits = [idleDirect ? VideoPictureGate.burstBytes(rate) : rate/5, 1] as CFArray
-                VTSessionSetProperty(codec,key:kVTCompressionPropertyKey_DataRateLimits,value:limits)
-            }
-        }
+        if let rate = budget { requestBitrate(rate) }
         if PeerCapture.refreshVideo { lock.withLock { refreshRequested=true } }
         let existing=samples(after:time)
         // Joining a moving, already encoded window can otherwise send up to

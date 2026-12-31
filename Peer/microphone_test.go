@@ -63,3 +63,46 @@ func TestMicDirect(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+// Simulate the initial UI stall when a remote speech session opens.
+func TestPilotMicInitialBurst(t *testing.T) {
+	v, _ := NewLink("", "")
+	h, _ := NewLink("", "")
+	defer v.Close()
+	defer h.Close()
+	o, e := v.Offer()
+	if e != nil {
+		t.Fatal(e)
+	}
+	a, e := h.Answer(o)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if v.Accept(a) != nil || !v.Ready(5000) {
+		t.Fatal("no peer")
+	}
+	if e := v.OpenVoiceMic(); e != nil {
+		t.Fatal(e)
+	}
+	for i := 0; i < 150 && (!v.MicReady() || !h.MicReady()); i++ {
+		time.Sleep(10 * time.Millisecond)
+	}
+	for i := 0; i < 18; i++ {
+		b := make([]byte, 661)
+		b[0] = 28
+		b[20] = byte(i)
+		if e := v.SendMic(b); e != nil {
+			t.Fatal(e)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	for i := 0; i < 18; i++ {
+		b, e := h.ReadMic(500)
+		if e != nil || len(b) != 661 {
+			t.Fatalf("frame %d missing", i)
+		}
+		if b[20] != byte(i) {
+			t.Fatalf("expected frame %d, received %d", i, b[20])
+		}
+	}
+}

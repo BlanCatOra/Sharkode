@@ -18,7 +18,7 @@ final class DeviceShelf {
         if(id.isEmpty())return;
         try{
             JSONObject item=new JSONObject();
-            for(String key:new String[]{"device","secret","computer","target","windowsHost","windowName"})
+            for(String key:new String[]{"device","secret","computer","target","windowsHost","windowName","directAddress","directPort"})
                 if(session.has(key))item.put(key,session.get(key));
             for(int i=0;i<devices.length();i++){
                 if(id.equals(devices.getJSONObject(i).optString("device"))){item.put("alias",devices.getJSONObject(i).optString("alias"));devices.put(i,item);return;}
@@ -150,7 +150,7 @@ final class DeviceShelf {
             app.video.execute(app.direct::close);
             app.host=next;app.computer=state.optString("computer");app.target=state.optString("target");
             app.lastWindowName=state.optString("windowName");app.windowsHost=state.optBoolean("windowsHost");
-            app.paired=keep.length()>0;app.keyboard=false;app.inputEnabled=false;app.scrollToBottom=false;
+            app.paired=keep.length()>0;app.keyboard=false;app.inputEnabled=false;
             app.windows=new JSONArray();app.frame="";app.instance="";app.layout();
         }catch(Exception e){app.note("未能更新本机设备列表，请重试");}
     }

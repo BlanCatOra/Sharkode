@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/stun/v4"
@@ -58,11 +59,25 @@ func (t *XORMappedAddrTransaction) RunPacketConn( //nolint:cyclop
 	}()
 
 	var readerDone chan struct{}
+	sends := 0
 	addr, err := t.Get(ctx, time.Until(deadline), func(_ context.Context, request []byte) error {
 		if _, writeErr := conn.WriteTo(request, serverAddr); writeErr != nil {
 			return writeErr
 		}
 
+		// Send at most one extra packet after three unanswered primary probes.
+		// Keep a single reader and the original transaction live until deadline.
+		sends++
+		if t.Alternate != nil && sends >= 4 && t.probe.Load() == nil {
+			select {
+			case alt := <-t.Alternate:
+				if other, e := NewXORMappedAddrTransaction(); e == nil && alt != nil {
+					t.probe.Store(&alternateProbe{alt, other})
+					_, _ = conn.WriteTo(other.request.Raw, alt)
+				}
+			default:
+			}
+		}
 		if readerDone == nil {
 			readerDone = make(chan struct{})
 			go t.readPacketConn(conn, serverAddr, readerDone)
@@ -107,6 +122,10 @@ func (t *XORMappedAddrTransaction) readPacketConn(conn net.PacketConn, serverAdd
 		if sameAddr(sourceAddr, serverAddr) && t.HandleResponse(response) {
 			return
 		}
+		if p := t.probe.Load(); p != nil && sameAddr(sourceAddr, p.server) && p.tx.HandleResponse(response) && p.tx.err == nil {
+			t.complete(p.tx.mappedAddress, nil)
+			return
+		}
 	}
 }
 
@@ -121,11 +140,18 @@ func sameAddr(a, b net.Addr) bool {
 	return aAddr.Port() == bAddr.Port() && aAddr.Addr().Unmap() == bAddr.Addr().Unmap()
 }
 
+type alternateProbe struct {
+	server *net.UDPAddr
+	tx     *XORMappedAddrTransaction
+}
+
 // XORMappedAddrTransaction is a stateful STUN binding transaction. Responses
 // may be delivered asynchronously with HandleResponse.
 type XORMappedAddrTransaction struct {
 	// ShortRetry is set before starting dedicated first-party discovery.
 	ShortRetry    bool
+	Alternate     <-chan *net.UDPAddr
+	probe         atomic.Pointer[alternateProbe]
 	request       *stun.Message
 	done          chan struct{}
 	completeOnce  sync.Once
@@ -163,9 +189,10 @@ func (t *XORMappedAddrTransaction) Get( //nolint:cyclop
 	transactionCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	initialRTO := getXORMappedAddrInitialRTO
-	if t.ShortRetry && timeout <= 1200*time.Millisecond {
-		// Fit sends at 0, 250 and 750 ms in the first gather budget.
-		initialRTO = 250 * time.Millisecond
+	fast := t.ShortRetry && timeout <= 2100*time.Millisecond
+	if fast {
+		// First-party only. Send at 0/150/450/900 ms and 1500 on full retry.
+		initialRTO = 150 * time.Millisecond
 	}
 	for attempt := 0; ; attempt++ {
 		select {
@@ -187,6 +214,12 @@ func (t *XORMappedAddrTransaction) Get( //nolint:cyclop
 			return nil, err
 		}
 		wait := initialRTO << attempt
+		// Reserve 300ms for the fourth reply within the mobile 1.2s budget.
+		if fast && attempt == 2 {
+			wait = 450 * time.Millisecond
+		} else if fast && wait > 600*time.Millisecond {
+			wait = 600 * time.Millisecond
+		}
 		if attempt == getXORMappedAddrMaxRequests-1 {
 			wait = getXORMappedAddrInitialRTO * getXORMappedAddrFinalWaitMultiplier
 		}

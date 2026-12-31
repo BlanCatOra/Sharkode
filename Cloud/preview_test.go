@@ -17,6 +17,7 @@ import (
 
 func TestPreviewRoomAndRevocation(t *testing.T) {
 	g := &gateway{dir: t.TempDir(), signing: random(32), requests: make(chan struct{}, 12)}
+	g.media, _ = newMediaBudget("16000")
 	account := credential{Salt: random(16), Hash: random(32)}
 	encoded, _ := json.Marshal(account)
 	path := filepath.Join(g.dir, "user-reader")
@@ -41,11 +42,14 @@ func TestPreviewRoomAndRevocation(t *testing.T) {
 			t.Fatal("viewer authorization")
 		}
 	}
-	host, _, e := dial("host", hostToken)
+	host, handshake, e := dial("host", hostToken)
 	if e != nil {
 		t.Fatal(e)
 	}
 	defer host.Close()
+	if handshake.Header.Get("X-Sharkode-Relay-Profile") != "economy" {
+		t.Fatal("missing free profile")
+	}
 	viewer, _, e := dial("viewer", token)
 	if e != nil {
 		t.Fatal(e)

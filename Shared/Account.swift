@@ -57,6 +57,40 @@ private final class NoRedirect: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
+// Use the HTTPS origin's clock, never change the system clock.
+actor SignalTime {
+    static let shared = SignalTime()
+    private var samples = [String:(Double,ContinuousClock.Instant)]()
+    private let parser: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier:"en_US_POSIX")
+        f.timeZone = TimeZone(secondsFromGMT:0)
+        f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return f
+    }()
+    func observe(_ key:String, _ header:String) {
+        guard let date = parser.date(from:header) else {return}
+        samples[key] = (date.timeIntervalSince1970,.now)
+    }
+    func now(_ key:String) -> Double? {
+        guard let (epoch,start) = samples[key] else {return nil}
+        let age = start.duration(to:.now)
+        guard age < .seconds(300) else {return nil}
+        return epoch + Double(age.components.seconds) + Double(age.components.attoseconds)/1e18
+    }
+}
+
+final class SignalGate {
+    private var seen = [UUID:Double]()
+    func accept(_ id:UUID, expires:Double, now:Double) -> Bool {
+        guard expires.isFinite, now.isFinite, (now...now+60).contains(expires) else {return false}
+        if seen.count >= 512 {seen = seen.filter { $0.value >= now }}
+        guard seen.count < 8192, seen[id] == nil else {return false}
+        seen[id] = expires
+        return true
+    }
+}
+
 struct CloudAccount: Codable {
     let host: String
     let port: UInt16
@@ -74,8 +108,35 @@ struct CloudAccount: Codable {
     }()
     static let storage = "login"
     static let service = SharkodeService.activeHost
+    private var privateRouteKey:String {
+        "relay.route." + Data(SHA256.hash(data:Data((serviceHost+"/"+username).utf8))).base64EncodedString()
+    }
+    var privateRoute:String { UserDefaults.standard.string(forKey:privateRouteKey) ?? "off" }
+    var allowsOfficialVideo:Bool { privateRoute == "off" || privateRoute.hasSuffix("+official") }
+    func rememberRoute(_ value:String) {
+        guard ["off","auto","first","only","auto+official","first+official"].contains(value),value != privateRoute else {return}
+        UserDefaults.standard.set(value,forKey:privateRouteKey)
+    }
     var serviceHost: String { SharkodeService.host(host, port: port) }
-    static let client = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+    static let client: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpMaximumConnectionsPerHost = 24
+        return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
+    }()
+
+    private var clockKey:String { "\(serviceHost):\(port)" }
+    func signalNow() async -> Double {
+        if let now = await SignalTime.shared.now(clockKey) {return now}
+        var parts = URLComponents()
+        parts.scheme="https"; parts.host=serviceHost; parts.port=Int(port); parts.path="/health"
+        if let url=parts.url,
+           let (_,response) = try? await Self.client.data(for:URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:2)),
+           let http=response as? HTTPURLResponse, http.statusCode==204,
+           let date=http.value(forHTTPHeaderField:"Date") {
+            await SignalTime.shared.observe(clockKey,date)
+        }
+        return await SignalTime.shared.now(clockKey) ?? Date().timeIntervalSince1970
+    }
 
     func post(_ path: String, data: Data? = nil, contentType:String = "application/json", timeout:TimeInterval = 18, attachment:Bool = false, privacy:Bool = false, videoRoute:String? = nil, pictureKind:String? = nil, visiblePreview: UUID? = nil) async throws -> Data {
         var parts = URLComponents()
@@ -84,7 +145,7 @@ struct CloudAccount: Codable {
         var request = URLRequest(url: url, timeoutInterval: timeout)
         request.httpMethod = "POST"; request.httpBody = data
         if path.hasSuffix("/pull") { request.setValue("1", forHTTPHeaderField:"X-Sharkode-Upload-Meter") }
-        if path.hasSuffix("/pull") || path.hasSuffix("/call") || videoRoute != nil {
+        if path.hasPrefix("private-relay/") || path.hasSuffix("/pull") || path.hasSuffix("/call") || videoRoute != nil {
             request.setValue(Self.routeClient, forHTTPHeaderField:"X-Sharkode-Client")
             #if os(macOS) && canImport(SharkPeer)
             request.setValue("yes", forHTTPHeaderField:"X-Sharkode-Peer")
@@ -101,6 +162,12 @@ struct CloudAccount: Codable {
         request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         if !token.isEmpty { request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization") }
         let (body, response) = try await Self.client.data(for: request)
+        if path.hasSuffix("/call"),let response=response as? HTTPURLResponse,
+           let hint=response.value(forHTTPHeaderField:"X-Sharkode-Private") { rememberRoute(hint) }
+        if let http=response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+           let date=http.value(forHTTPHeaderField:"Date") {
+            await SignalTime.shared.observe(clockKey,date)
+        }
         switch (response as? HTTPURLResponse)?.statusCode {
         case 200, 202, 204: return body
         case 503 where String(decoding: body, as: UTF8.self).contains("email_login_disabled"): throw LinkError("邮箱注册与登录当前不可用，请使用 Apple 继续。")
@@ -115,6 +182,7 @@ struct CloudAccount: Codable {
             throw LinkError("暂时无法使用画面中转。")
         case 412: throw LinkError("请更新 Sharkode 后再连接。")
         case 426 where attachment: throw LinkError("请更新电脑端后再上传文件。")
+        case 402 where path=="commerce/meter": throw RemoteRejection(reason:"Core 和 Canvas 共用的发送次数已用完，请在设置中查看会员与次数。")
         case 402 where path=="commerce/upload-meter": throw RemoteRejection(reason:"今日免费文件上传次数已用完，明天再试或开通 Pro。")
         case 402 where privacy || path=="commerce/privacy-access": throw RemoteRejection(reason:"隐私屏仅限 Pro 会员使用。")
         case 402 where String(decoding: body, as: UTF8.self).contains("pro_feature_required"): throw RemoteRejection(reason: "AI 任务提醒和文件上传为 Pro 会员功能。可在设置中查看 Pro 会员。")
@@ -185,6 +253,19 @@ struct CloudCall: Codable {
     let expires: Double
     var relayAfter: UUID?
     var relayQuality: String?
+    var stillDigest: Data?
+
+    func compactStill(_ reply:Reply)->Reply {
+        guard let digest=stillDigest, digest.count==32 else{return reply}
+        switch request {
+        case .screen, .window: break
+        default: return reply
+        }
+        guard case .state(var state)=reply, let jpeg=state.frame?.jpeg, !jpeg.isEmpty,
+              Data(SHA256.hash(data:jpeg))==digest else{return reply}
+        state.frame?.jpeg=Data()
+        return .state(state)
+    }
 }
 
 // A pull client can acknowledge the exact frame queued to its decoder.
@@ -200,6 +281,85 @@ func relayDelta(_ reply: Reply, after id: UUID?) -> Reply {
 
 struct VoiceReceiptMissing:Error {}
 
+enum RelayIdlePolicy {
+    static func seconds(idle: Double, still: Bool) -> Double? {
+        if idle >= 900 { return nil }
+        if idle >= 300 && still { return 4 }
+        return idle >= 120 ? 2 : 0
+    }
+}
+
+#if os(iOS)
+import Combine
+
+// Scoped to the foreground viewer. Only a relay producer can enter standby.
+@MainActor final class RelayIdle: ObservableObject {
+    static let shared = RelayIdle()
+    struct Slow: Error {}
+    @Published private(set) var paused = false
+    private var last = ProcessInfo.processInfo.systemUptime
+    private var reported = -Double.infinity
+    private var delivered = -Double.infinity
+    private var stream: UUID?
+    private var target: Pairing?
+    var age: Double { ProcessInfo.processInfo.systemUptime - last }
+    func reset() {
+        stream=nil; target=nil; paused=false
+        last=ProcessInfo.processInfo.systemUptime
+        delivered = -Double.infinity
+        reported = -Double.infinity
+    }
+    func touch() {
+        last=ProcessInfo.processInfo.systemUptime
+        if paused {paused=false}
+        guard last-delivered < 16, last-reported >= 5, let p=target, let id=p.device,
+              let account=try? CloudTransport.account(p) else {return}
+        reported=last
+        let path="routes/"+id.uuidString.lowercased()+"/"+UUID().uuidString.lowercased()+"/interaction"
+        Task { _ = try? await account.post(path,timeout:3) }
+    }
+    func begin(_ p:Pairing)->UUID {
+        let token=UUID()
+        stream=token; target=p
+        return token
+    }
+    func end(_ token:UUID) {
+        guard stream==token else{return}
+        stream=nil;target=nil;paused=false
+    }
+    func frame() throws {
+        try Task.checkCancellation()
+        delivered=ProcessInfo.processInfo.systemUptime
+        if age >= 120 {throw Slow()}
+    }
+    func conserve(_ p:Pairing,window:String?,token:UUID,yield:(Snapshot)->Void) async throws {
+        var previous:Data?
+        while age>=120 {
+            try Task.checkCancellation()
+            guard stream==token else {throw CancellationError()}
+            if age>=900 {
+                if !paused {paused=true}
+                try await Task.sleep(for:.milliseconds(150))
+                continue
+            }
+            var state=try await CloudTransport.exchange(window.map(Request.window) ?? .screen,pairing:p,using:CloudTransport.account(p),previousStill:previous)
+            if let previous,state.frame?.jpeg.isEmpty==true,state.frame?.avcPayload==nil {state.frame?.jpeg=previous}
+            try Task.checkCancellation()
+            guard stream==token else {throw CancellationError()}
+            guard let image=state.frame?.jpeg,!image.isEmpty else {throw LinkError("电脑暂未返回画面。")}
+            delivered=ProcessInfo.processInfo.systemUptime
+            yield(state)
+            let interval=RelayIdlePolicy.seconds(idle:age,still:previous==image) ?? 0
+            previous=image
+            let until=delivered+interval
+            while age>=120 && age<900 && ProcessInfo.processInfo.systemUptime<until {
+                try await Task.sleep(for:.milliseconds(100))
+            }
+        }
+    }
+}
+#endif
+
 enum CloudTransport {
     static func account(_ pairing: Pairing) throws -> CloudAccount {
         guard let account = SecureStore.read(CloudAccount.self, CloudAccount.storage), account.serviceHost.lowercased() == pairing.serviceHost.lowercased(), account.port == pairing.port else { throw LinkError("请先登录配对码对应的服务器。") }
@@ -208,7 +368,7 @@ enum CloudTransport {
     static func exchange(_ request: Request, pairing: Pairing) async throws -> Snapshot {
         return try await exchange(request, pairing: pairing, using: account(pairing))
     }
-    static func exchange(_ request: Request, pairing: Pairing, using account: CloudAccount, timeout: TimeInterval? = nil) async throws -> Snapshot {
+    static func exchange(_ request: Request, pairing: Pairing, using account: CloudAccount, timeout: TimeInterval? = nil, previousStill:Data?=nil) async throws -> Snapshot {
         guard let device = pairing.device else { throw LinkError("旧局域网绑定已停用，请扫描电脑上的账号绑定码。") }
         let videoRoute:String?
         var pictureKind:String?
@@ -219,7 +379,8 @@ enum CloudTransport {
         case .videoWindow,.detailedWindow:videoRoute="relay";pictureKind="pull"
         default:videoRoute=nil
         }
-        let call = CloudCall(request: request, expires: Date().addingTimeInterval(15).timeIntervalSince1970)
+        if videoRoute == "relay" && !account.allowsOfficialVideo {throw LinkError("私有节点未连通，已关闭官方画面中转。")}
+        let call = CloudCall(request: request, expires: (await account.signalNow()) + 15, stillDigest:previousStill.map{Data(SHA256.hash(data:$0))})
         let packet = try CloudPacket.seal(call, id: UUID(), pairing: pairing, direction: "call")
         let privacy:Bool
         if case .privacyScreen(_, _, let mode) = request {privacy = mode != "off"} else {privacy=false}
@@ -275,7 +436,7 @@ enum CloudTransport {
                         if let window=videoTarget, liveCapable, Date() >= retryLiveAfter, await reading().video {
                             do {
                                 let session = UUID()
-                                _ = try await exchange(.openPreview(window, session, quality: RemoteQuality.selected.wire), pairing: pairing)
+                                _ = try await exchange(.openPreview(window, session, quality: RemoteQuality.selected.wire, localPointer:true), pairing: pairing)
                                 let viewer = try await PreviewViewer(account: account(pairing), pairing: pairing, session: session)
                                 try await viewer.consume { state in
                                     stream.yield(state)
@@ -331,6 +492,51 @@ enum CloudTransport {
     static var recent:String { Date().timeIntervalSince(seen)<15 ? last : "尚未观察到画面传输" }
 }
 
+// Both cloud listeners and direct RPC share one in-flight gate per pairing.
+// Only original Canvas messages consume the same send allowance as Core.
+@MainActor
+final class CanvasSendMeter {
+    private var busy = Set<UUID>()
+    func run(_ call: ChatCall, measure: (UUID,String) async throws -> Void,
+             handle: (Request) async -> Reply) async -> Reply {
+        guard call.op == .send else { return await handle(.chat(call)) }
+        guard busy.insert(call.id).inserted else { return .rejected("正在发送这条消息，请稍候。") }
+        defer { busy.remove(call.id) }
+        let lookup = ChatCall(op: .receipt, thread: call.thread, session: call.session, id: call.id)
+        let prior = await handle(.chat(lookup))
+        switch prior {
+        case .rejected: return prior
+        case .state(let state):
+            if let r = state.agentPage?.receipt, r != "unknown" { return prior }
+        }
+        // Never accept a phone-provided Core meter key for a new Canvas send.
+        let action = UUID()
+        do {
+            try await measure(action,"reserve")
+        } catch let rejection as RemoteRejection {
+            return .rejected(rejection.reason)
+        } catch {
+            // The reservation might have reached the gateway before the response was lost.
+            try? await measure(action,"release")
+            return .rejected("暂时无法核实发送次数，消息未发送。")
+        }
+        guard !Task.isCancelled else {
+            try? await measure(action,"release")
+            return .rejected("共享已结束，消息未发送。")
+        }
+        let result = await handle(.chat(call))
+        let accepted: Bool
+        if case .state(let state) = result { accepted = state.agentPage?.receipt == "accepted" }
+        else { accepted = false }
+        // A failed accounting response must never trigger another desktop send.
+        for _ in 0..<2 {
+            do { try await measure(action,accepted ? "commit" : "release"); break }
+            catch { continue }
+        }
+        return result
+    }
+}
+
 @MainActor
 enum CloudDevice {
     static func serve(pairing: Pairing, device: UUID, account: CloudAccount, releaseInput:@escaping @MainActor ()->Void = {},
@@ -345,13 +551,24 @@ enum CloudDevice {
         peer.pauseVideo=pauseVideo
         #endif
         defer { publisher.stop(); peer.stop() }
-        async let frames: Void = listen(pairing: pairing, device: device, account: account, publisher: publisher, peer:peer, expired:expired, handle: handle, status: status)
-        await listen(pairing: pairing, device: device, account: account, publisher: publisher, peer:peer, expired:expired, handle: handle, status: status)
+        let gate = SignalGate()
+        let canvasMeter = CanvasSendMeter()
+        async let frames: Void = listen(pairing: pairing, device: device, account: account, publisher: publisher, peer:peer, gate:gate, canvasMeter:canvasMeter, expired:expired, handle: handle, status: status)
+        await listen(pairing: pairing, device: device, account: account, publisher: publisher, peer:peer, gate:gate, canvasMeter:canvasMeter, expired:expired, handle: handle, status: status)
         await frames
     }
-    private static func listen(pairing: Pairing, device: UUID, account: CloudAccount, publisher: PreviewPublisher, peer:HostPeerSession,
+    private static func listen(pairing: Pairing, device: UUID, account: CloudAccount, publisher: PreviewPublisher, peer:HostPeerSession, gate:SignalGate, canvasMeter:CanvasSendMeter,
                                expired: @MainActor () -> Void, handle: @escaping @MainActor (Request) async -> Reply, status: (String) -> Void) async {
         @MainActor func execute(_ req:Request) async throws -> Reply {
+            if case .chat(let call) = req, call.op == .send {
+                return await canvasMeter.run(call, measure: { id, phase in
+                    let data = try JSONEncoder().encode(["Device":device.uuidString,"Action":id.uuidString,"Phase":phase])
+                    // Keep settlement independent of a viewer disconnecting during delivery.
+                    try await Task {
+                        _ = try await account.post("commerce/meter",data:data,timeout:4)
+                    }.value
+                }, handle:handle)
+            }
             if case .control(let action) = req, case .type = action.gesture,
                account.token.split(separator:":").dropFirst(2).first?.hasPrefix("dev.") == true {
                 func measure(_ phase:String) async throws {
@@ -377,27 +594,41 @@ enum CloudDevice {
             } else { return await handle(req) }
         }
         let path = "devices/" + device.uuidString.lowercased()
+        var pullFailures=0
         while !Task.isCancelled {
             do {
-                let raw = try await account.post(path + "/pull")
+                let raw:Data
+                do {
+                    raw = try await account.post(path + "/pull")
+                    pullFailures=0
+                } catch let error as URLError where [.networkConnectionLost,.timedOut,.cannotConnectToHost,.notConnectedToInternet].contains(error.code) {
+                    guard !Task.isCancelled else {return}
+                    status(error.localizedDescription)
+                    let delay=[250,1000,2000][pullFailures]
+                    pullFailures=min(2,pullFailures+1)
+                    try await Task.sleep(for:.milliseconds(delay))
+                    continue
+                }
                 try Task.checkCancellation()
                 status("手机可连接")
                 guard !raw.isEmpty else { continue }
                 let packet = try JSONDecoder().decode(CloudPacket.self, from: raw)
                 let call = try packet.open(CloudCall.self, pairing: pairing, direction: "call")
-                let now = Date().timeIntervalSince1970
-                guard (now...now + 60).contains(call.expires) else { continue }
+                let now = await account.signalNow()
                 let reply: Reply
-                if let denied=packet.relayDenied, RelayRestriction(rawValue:denied) != nil, call.request.isRelayPicture {
+                if !gate.accept(packet.id,expires:call.expires,now:now) {
+                    reply = .rejected("请求已过期或重复，请检查手机和电脑的自动时间设置后重试。")
+                } else if let denied=packet.relayDenied, RelayRestriction(rawValue:denied) != nil, call.request.isRelayPicture {
                     reply = .rejected("当前无法使用画面中转，请切换网络后重试直连。")
                 } else if case .peerOffer(let id,let offer) = call.request, case .state(var s) = await handle(.status) {
                     do {
                         #if os(macOS)
+                        s.systemAudio=true
                         s.remoteMicrophone=true // Capability only. Each press requires live host consent.
                         #endif
                         s.backgroundHold=true
                         s.independentInput=true;s.peerPointer=true;s.deltaVideo=true; s.directRPC=true;s.companionPreview=true
-                        s.peerAnswer = try await peer.answer(id,offer,server:account.serviceHost) { req in
+                        s.peerAnswer = try await peer.answer(id,offer,server:account.serviceHost,account:account,device:device) { req in
                             do { return try await execute(req) }
                             catch { return .rejected("未能确认执行结果，请查看电脑后再试。") }
                         };reply = .state(s) }
@@ -411,10 +642,10 @@ enum CloudDevice {
                     let status=await handle(.status)
                     if case .state=status, peer.renew(id) {reply=status}
                     else {reply = .rejected("直连已结束。")}
-                } else if case .openPreview(let window, let session, let quality) = call.request {
+                } else if case .openPreview(let window, let session, let quality, let localPointer) = call.request {
                     let ready = await handle(.status)
                     if case .state = ready {
-                        try publisher.start(window: window, quality:RemoteQuality(rawValue:quality ?? "") ?? .auto, session: session, pairing: pairing, account: account, handle: handle)
+                        try publisher.start(window: window, localPointer:localPointer == true, quality:RemoteQuality(rawValue:quality ?? "") ?? .auto, session: session, pairing: pairing, account: account, handle: handle)
                     }
                     reply = ready
                 } else if case .videoWindow = call.request {
@@ -430,7 +661,7 @@ enum CloudDevice {
                     reply = relayDelta(captured, after:call.relayAfter)
                 } else { reply = try await execute(call.request) }
                 try Task.checkCancellation()
-                let answer = try CloudPacket.seal(reply, id: packet.id, pairing: pairing, direction: "reply")
+                let answer = try CloudPacket.seal(call.compactStill(reply), id: packet.id, pairing: pairing, direction: "reply")
                 _ = try await account.post(path + "/reply", data: JSONEncoder().encode(answer))
                 switch call.request {
                 case .videoWindow, .screen, .window, .detailedWindow:

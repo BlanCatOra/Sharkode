@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import CoreMedia
 import OSLog
 import Security
@@ -44,13 +45,21 @@ struct PairedComputer: Codable, Identifiable {
     struct Sample: Decodable, Equatable {
         let phase: Int
         let ms: Int
+        let manual: Bool?
+
+        init(phase:Int, ms:Int, manual:Bool? = nil) {
+            self.phase = phase
+            self.ms = ms
+            self.manual = manual
+        }
     }
     enum Path: String {
-        case lan, v6, v4, mesh, relay, peer
-        static let visible: [Path] = [.lan,.v6,.v4,.mesh,.relay]
+        case lan, v6, v4, mesh, relay, peer, node = "private"
+        static let visible: [Path] = [.lan,.v6,.v4,.mesh,.node,.relay]
         var title: String {
             switch self {
             case .lan: "局域网直连"
+            case .node: "私有中转"
             case .mesh: "Tailscale 虚拟网络直连"
             case .v6: "IPv6 公网直连"
             case .v4: "IPv4 NAT 穿透直连"
@@ -65,6 +74,20 @@ struct PairedComputer: Codable, Identifiable {
     private var relay: UUID?
     @Published private var connected = false
     var waitingForFrame: Bool { connected || paths[.relay]?.phase == 4 }
+    var displayedPaths: [Path] {
+        Path.visible.filter { $0 != .mesh || paths[$0] != nil }
+    }
+    func idleLabel(_ path:Path, policy:String) -> String {
+        if path == .relay { return policy == "off" || policy.hasSuffix("+official") ? "备用" : "未启用" }
+        if path == .node && policy == "off" { return "未启用" }
+        if ready || waitingForFrame { return "未使用" }
+        if path == .node && policy.hasPrefix("auto") { return "备用" }
+        if path != .node && policy == "only" { return "未使用" }
+        return "待探测"
+    }
+    func statusNote(_ previous:String) -> String {
+        waitingForFrame || ready ? "" : previous
+    }
     func begin() -> Int {
         attempt += 1
         connected = false
@@ -123,9 +146,16 @@ final class PhoneModel: ObservableObject {
     @Published private(set) var progress = ConnectionProgress()
     @Published private(set) var account: CloudAccount?
     @Published private(set) var computers: [PairedComputer] = []
+    @Published var chatFocus:String?
+    func enterChat(_ focus:String="") {
+        select(nil)
+        suspend()
+        privacySuspended = false
+        chatFocus=focus
+    }
     var pairing: Pairing? { computers.first?.pair }
     var currentName: String { computers.first?.displayName ?? "绑定电脑" }
-    private static func library(_ user: CloudAccount) -> String {
+    static func library(_ user: CloudAccount) -> String {
         let namespace = user.serviceHost == SharkodeService.activeHost && user.port == 443 ? SharkodeService.originalHost : user.host.lowercased()
         return "devices/\(namespace)/\(user.port)/\(user.username)"
     }
@@ -167,7 +197,11 @@ final class PhoneModel: ObservableObject {
     private func completeLocalErasure(_ a:CloudAccount) throws {
         let root=Self.library(a)
         resetDevice()
+        #if canImport(SharkPeer)
+        TailnetSession.shared.eraseAccount(root)
+        #endif
         try SecureStore.removeLibrary(root)
+        try SecureStore.remove("island/"+root)
         try SentHistory.erase(root); try Vault.write(nil); try SecureStore.remove(CloudAccount.storage)
         UserDefaults.standard.removeObject(forKey:CloudVoiceConsent.key(a))
         UserDefaults.standard.removeObject(forKey:"erase.pending."+SentHistory.digest(root))
@@ -243,6 +277,7 @@ final class PhoneModel: ObservableObject {
     @Published var error = ""
     @Published var networkNote = ""
     @Published var relayRestriction:RelayRestriction?
+    @Published var captureUnavailable=false
     @Published private(set) var target: WindowTarget?
     @Published private(set) var focus: UUID?
     static let desktop = WindowTarget(id: "desktop", app: "整块主屏幕", title: "")
@@ -260,21 +295,25 @@ final class PhoneModel: ObservableObject {
         if saved[1] == Self.desktop.id, let state = try? await CloudTransport.exchange(.status,pairing:pairing),
            !Task.isCancelled, current == revision, state.instance.uuidString == saved[0] {
             snapshot = state
+            readPrivacy(state)
             select(Self.desktop)
             return
         }
         guard let state = try? await CloudTransport.exchange(.windows, pairing: pairing),
               !Task.isCancelled, current == revision, state.instance.uuidString == saved[0] else { return }
         snapshot = state
+        readPrivacy(state)
         if let window = state.windows?.first(where: { $0.id == saved[1] && (saved.count < 4 || $0.app == saved[2]) }) { select(window) }
     }
     func select(_ target: WindowTarget?) {
+        RelayIdle.shared.reset()
         progress = ConnectionProgress()
         #if canImport(SharkPeer)
         OpeningTrace.current?.finish()
         OpeningTrace.current = target == nil ? nil : pairing.flatMap {OpeningTrace($0,host:snapshot,kind:self.target==nil ? "open":"switch")}
         #endif
         relayRestriction=nil
+        captureUnavailable=false
         if target == nil { leavePrivacy() }
         if let prior = self.target { draftByWindow[prior.id] = draft; preserveDraft() }
         draft = target.flatMap { item in draftByWindow[item.id] ?? draftKey(item).flatMap { SecureStore.read(String.self,$0) } } ?? ""
@@ -301,6 +340,7 @@ final class PhoneModel: ObservableObject {
         } else { UserDefaults.standard.removeObject(forKey: Self.lastTargetKey) }
         readUntil = .distantPast
         revision += 1
+        voiceProbe?.cancel();voiceProbe=nil;voiceHint=nil
         switchingPreview = self.target != nil && target != nil && picture != nil
         // picture is only the decoder seed for live AVC. Keep the actual
         // displayed frame while switching targets and detaching its layer.
@@ -342,44 +382,131 @@ final class PhoneModel: ObservableObject {
     @Published private(set) var privacyExitKey = "Esc"
     @Published private(set) var changingPrivacy = false
     private var privacyWorker: Task<Void, Never>?
-
+    private var privacyLease: (instance: UUID, device: UUID?, lease: UUID)?
+    private var privacySuspended = false
     func togglePrivacy() async throws {
         guard !changingPrivacy, let pairing, let instance = snapshot?.instance else { return }
         let enable = !privacyActive
         guard !enable || (online && target != nil) else { throw LinkError("请先打开电脑画面。") }
+        privacyRead = UUID()
         changingPrivacy = true
         defer { changingPrivacy = false }
         let lease = UUID()
         let account = try CloudTransport.account(pairing)
         let answer = try await CloudTransport.exchange(.privacyScreen(instance, lease, enable ? "on" : "off"), pairing: pairing, using: account, timeout: 4)
         guard answer.instance == instance, snapshot?.instance == instance, self.pairing?.device == pairing.device,
-              !enable || (target != nil && online) else { return }
+              !enable || (target != nil && online && !privacySuspended) else { return }
         privacyWorker?.cancel()
         privacyExitKey = PrivacyExitKey.normalized(answer.privacyExitKey)
-        privacyActive = enable
-        guard enable else { return }
+        privacyLease = nil
+        privacyActive = enable && answer.privacyActive == true
+        privacyWorker = nil
+        guard privacyActive, answer.privacyManualOff != true else { return }
+        keepLegacyPrivacy(instance: instance, lease: lease, pairing: pairing, immediate: false)
+    }
+
+    private func keepLegacyPrivacy(instance: UUID, lease: UUID, pairing: Pairing, immediate: Bool) {
+        privacyWorker?.cancel()
+        privacyLease = (instance, pairing.device, lease)
         privacyWorker = Task { [weak self] in
             do {
+                var delay = immediate ? 0 : 3000
+                var retry = false
+                let account = try CloudTransport.account(pairing)
                 while !Task.isCancelled {
-                    try await Task.sleep(for: .seconds(3))
-                    guard self?.online == true, self?.target != nil, self?.snapshot?.instance == instance,
+                    try await Task.sleep(for: .milliseconds(delay))
+                    // Switching targets clears online until the first fresh frame.
+                    // Wait briefly without sending any renewals against stale video.
+                    for _ in 0..<12 {
+                        if self?.online == true, Date().timeIntervalSince(self?.lastFrameAt ?? .distantPast) < 6 { break }
+                        try await Task.sleep(for: .milliseconds(250))
+                    }
+                    guard !Task.isCancelled, self?.privacySuspended == false,
+                          self?.online == true, self?.target != nil, self?.snapshot?.instance == instance,
                           self?.pairing?.device == pairing.device,
                           Date().timeIntervalSince(self?.lastFrameAt ?? .distantPast) < 6 else { break }
-                    _ = try await CloudTransport.exchange(.privacyScreen(instance, lease, "renew"), pairing: pairing, using: account, timeout: 4)
+                    do {
+                        let reply = try await CloudTransport.exchange(.privacyScreen(instance, lease, "renew"), pairing: pairing, using: account, timeout: 2)
+                        try Task.checkCancellation()
+                        guard reply.instance == instance, reply.privacyActive == true else { break }
+                        self?.privacyActive = true
+                        retry = false
+                        delay = 3000
+                    } catch {
+                        let transient = (error as? URLError).map { [.timedOut, .networkConnectionLost, .notConnectedToInternet].contains($0.code) } ?? false
+                        guard !retry, transient || error is HostDidNotAnswer else { break }
+                        retry = true
+                        delay = 250
+                    }
                 }
             } catch {}
             guard !Task.isCancelled else { return }
+            self?.privacyLease = nil
+            self?.privacyWorker = nil
             self?.privacyActive = false
             self?.error = "隐私屏已退出或连接中断，请确认电脑屏幕状态。"
         }
     }
 
+    func prepareResumedPreview() {
+        guard target != nil, let pairing else { return }
+        prepareWindowOffer(snapshot, pairing: pairing)
+    }
+
+    private var privacyRead = UUID()
+
+    private func readPrivacy(_ state: Snapshot) {
+        guard state.privacyAllowed != nil else { return }
+        privacyRead = UUID()
+        privacyExitKey = PrivacyExitKey.normalized(state.privacyExitKey)
+        privacyAllowed = state.privacyAllowed
+        privacyActive = state.privacyActive == true
+    }
+
+    func resumePrivacy() {
+        let wasSuspended = privacySuspended
+        privacySuspended = false
+        guard wasSuspended, privacyActive, privacyLease == nil, let pairing,
+              let instance = snapshot?.instance else { return }
+        let read = UUID()
+        privacyRead = read
+        Task { [weak self] in
+            guard let state = try? await CloudTransport.exchange(.status, pairing: pairing),
+                  let self, self.privacyRead == read, !self.privacySuspended, !self.changingPrivacy,
+                  self.pairing?.device == pairing.device, self.snapshot?.instance == instance,
+                  state.instance == instance else { return }
+            self.readPrivacy(state)
+        }
+    }
+
     private func leavePrivacy() {
+        privacyRead = UUID()
+        privacyLease = nil
         privacyWorker?.cancel()
         privacyWorker = nil
         privacyAllowed = nil
         privacyExitKey = "Esc"
         privacyActive = false
+    }
+
+    // Share one in-flight window lookup. Never cache authorization or window contents.
+    private var voiceProbe:Task<Bool,Never>?
+    private var voiceHint:(available:Bool,until:ContinuousClock.Instant)?
+    var recentVoiceChoice:Bool? {
+        guard let hint=voiceHint,ContinuousClock.now<hint.until else {return nil}
+        return hint.available
+    }
+    func voiceChoiceAvailable() async -> Bool {
+        if let recentVoiceChoice {return recentVoiceChoice}
+        if let voiceProbe {return await voiceProbe.value}
+        let current=revision
+        let probe=Task { @MainActor in
+            defer {if current==revision {voiceProbe=nil}}
+            guard !Task.isCancelled,let list=try? await windows(),current==revision else {return false}
+            return VoiceChoices.supportsSkydive(list)
+        }
+        voiceProbe=probe
+        return await probe.value
     }
 
     func windows() async throws -> [WindowTarget] {
@@ -393,10 +520,12 @@ final class PhoneModel: ObservableObject {
         if snapshot?.instance != state.instance || (snapshot?.supportsPeer == nil && snapshot?.frame == nil) {
             snapshot = state
         }
-        privacyExitKey = PrivacyExitKey.normalized(state.privacyExitKey)
-        privacyAllowed = state.privacyAllowed
-        privacyActive = state.privacyActive == true
+        if !changingPrivacy { readPrivacy(state) }
         guard let windows = state.windows else { throw LinkError("请更新电脑端以使用窗口模式。") }
+        if target?.isDisplay==true {
+            let available=VoiceChoices.supportsSkydive(windows)
+            voiceHint=(available,.now.advanced(by:.seconds(available ? 15:3)))
+        }
         return windows
     }
     private var revision = 0
@@ -458,6 +587,14 @@ final class PhoneModel: ObservableObject {
         let current = computers.first.map { ids.contains($0.id) } ?? false
         if current { preserveDraft() }
         try store(computers.filter { !ids.contains($0.id) })
+        #if canImport(SharkPeer)
+        if let account = historyAccount {
+            for id in ids {
+                try? SecureStore.remove(TailnetHint.key(account,id))
+                try? SecureStore.remove(DirectAddressHint.key(account,id))
+            }
+        }
+        #endif
         if current { resetDevice() }
     }
     func archiveClearedDraft() throws {
@@ -471,8 +608,8 @@ final class PhoneModel: ObservableObject {
         draft = ""
     }
     private func resetDevice() {
+        chatFocus=nil
         #if canImport(SharkPeer)
-        RoutedPreview.resetPreference()
         WindowVideoRoute.discard()
         WindowPreviewOffer.discard()
         #endif
@@ -485,12 +622,15 @@ final class PhoneModel: ObservableObject {
         #if canImport(SharkPeer)
         OpeningTrace.current?.finish();OpeningTrace.current=nil
         #endif
-        leavePrivacy()
+        guard !privacySuspended else { return }
+        privacySuspended = true
+        let option = BackgroundConnection.selected
+        privacyWorker?.cancel()
+        privacyWorker = nil
         #if canImport(SharkPeer)
-        RoutedPreview.resetPreference()
         if online, !switchingPreview, let pairing, let target {
             WindowVideoRoute.pause(pairing, target:target == Self.desktop ? "$main-display" : target.id,
-                                   for:BackgroundConnection.selected)
+                                   for:option)
         } else { WindowVideoRoute.discard() }
         WindowPreviewOffer.discard()
         #endif
@@ -631,6 +771,7 @@ final class PhoneModel: ObservableObject {
                     trace?.submitted(newest.id,feed:videoFeed,previous:previousBuffer,avc:liveVideo,decoded:pixels != nil)
                     #endif
                     let tick=ProcessInfo.processInfo.systemUptime
+                    videoFeed.receivePointer(frame.pointer)
                     liveFrameID = frame.id
                     if image != nil || tick - lastMetadata >= 0.5 || snapshot?.instance != state.instance
                         || snapshot?.videoSelection != state.videoSelection || snapshot?.inputEnabled != state.inputEnabled
@@ -648,6 +789,12 @@ final class PhoneModel: ObservableObject {
                     }
                     lastFrameAt = Date()
                     if !online {online=true}
+                    if !privacySuspended, privacyWorker == nil, let pending = privacyLease {
+                        privacyLease = nil
+                        if pending.device == pairing.device, pending.instance == state.instance {
+                            keepLegacyPrivacy(instance: pending.instance, lease: pending.lease, pairing: pairing, immediate: true)
+                        } else { leavePrivacy() }
+                    }
                     if !networkNote.isEmpty {networkNote=""}
                     submittedFrames += 1
                 }
@@ -673,19 +820,25 @@ final class PhoneModel: ObservableObject {
             #endif
             relayRestriction=error as? RelayRestriction
             #if canImport(SharkPeer)
+            if error is RoutedPreview.CaptureFailure {
+                captureUnavailable=true
+                trace?.mark("captureError");trace?.finish()
+            }
             if relayRestriction != nil {trace?.mark("denied");trace?.finish()}
+            if (captureUnavailable || relayRestriction != nil), OpeningTrace.current === trace {OpeningTrace.current=nil}
             #endif
             let transient = socketInterruption || error is URLError || (error as? RemoteRejection)?.isPreviewTransient == true
             if !transient { picture = nil; switchingPreview = false }
             online = false
             snapshot?.frame = nil
             let ns=error as NSError
-            networkNote = (ns.domain==NSPOSIXErrorDomain && ns.code==Int(ENOTCONN)) || (ns.domain==NSURLErrorDomain && ns.code==NSURLErrorNetworkConnectionLost) ? "与电脑的连接已中断，正在重连。请确认电脑端已允许连接。" : error.localizedDescription
+            networkNote = ns.domain == NSURLErrorDomain && ns.code == NSURLErrorTimedOut ? "上次请求超时，正在重新连接。" : (ns.domain==NSPOSIXErrorDomain && ns.code==Int(ENOTCONN)) || (ns.domain==NSURLErrorDomain && ns.code==NSURLErrorNetworkConnectionLost) ? "与电脑的连接已中断，正在重连。请确认电脑端已允许连接。" : error.localizedDescription
         }
     }
     private var readingRequest: Task<Snapshot, Error>?
 
     func scroll(x: Double, y: Double, delta: Int, displayed: Snapshot?) async -> Bool {
+        RelayIdle.shared.touch()
         guard online, !sending, readingRequest == nil, let pairing, let state = displayed, let frameID = inputFrame(for: state),
               Date().timeIntervalSince(lastFrameAt) < 5 else { return false }
         let version = revision
@@ -737,6 +890,7 @@ final class PhoneModel: ObservableObject {
               let frameID=inputFrame(for: state), Date().timeIntervalSince(lastFrameAt)<5 else { return false }
         let version=revision
         let action=DesktopAction(id:UUID(),instance:state.instance,frame:frameID,gesture:gesture)
+        if gesture.isProjectedMotion {videoFeed.sentPointer(action.id)}
         #if canImport(SharkPeer)
         OpeningTrace.current?.interacted()
         do { if try await DirectInput.send(action,device:pairing.device){return version==revision} } catch {return false}
@@ -756,6 +910,7 @@ final class PhoneModel: ObservableObject {
     }
 
     func act(_ gesture: Gesture, displayed: Snapshot?) async {
+        RelayIdle.shared.touch()
         guard !sending else {error="正在等待电脑确认上一项操作。";return}
         if case .type = gesture, readingRequest != nil {error="桌面仍在滚动，停下后再点发送。";return}
         guard online, let pairing, let state = displayed, let frameID = inputFrame(for: state),
@@ -832,6 +987,7 @@ final class PhoneModel: ObservableObject {
 // A selection owns a trace, not an ICE session. Keep timestamps local and
 // batch only relative timings, never a frame ID, title, address or SDP.
 @MainActor final class OpeningTrace {
+    var viaPrivateNode=false
     var progress: ConnectionProgress?
     static var current:OpeningTrace?
     private let account:CloudAccount, endpoint:String
@@ -926,7 +1082,7 @@ final class PhoneModel: ObservableObject {
     func submitted(_ id:UUID,feed:CanvasVideoFeed,previous:CVPixelBuffer?,avc:Bool,decoded:Bool){
         guard !ended else{return}
         settleInteraction()
-        let direct=directIDs.contains(id), event=direct ? "visible":"relayVisible"
+        let direct=directIDs.contains(id), event=direct ? (viaPrivateNode ? "privateVisible":"visible"):"relayVisible"
         if progress?.ready == false {progress?.complete(direct:direct, relayed:relayIDs.contains(id))}
         if sourceIsDirect != direct {sourceIsDirect=direct;sourceEpoch+=1}
         let epoch=sourceEpoch
@@ -945,7 +1101,7 @@ final class PhoneModel: ObservableObject {
                     if direct {mark("decode")}
                     if let preview {verifiedRelay=preview}
                     mark(event)
-                    if shown==nil {shown=elapsed;timer(30)}
+                    if shown==nil {shown=elapsed;mark("outcome");timer(30)}
                     flush()
                     return
                 }
@@ -956,12 +1112,13 @@ final class PhoneModel: ObservableObject {
     func needsBuffer(_ id:UUID)->Bool {
         let direct=directIDs.contains(id)
         return !ended && (direct != sourceIsDirect || verifyingEpoch != sourceEpoch) &&
-            !seen.contains(direct ? "visible":"relayVisible")
+            !seen.contains(direct ? (viaPrivateNode ? "privateVisible":"visible"):"relayVisible")
     }
     func finish(){
         guard !ended else{return}
         settleInteraction()
-        if shown==nil && !seen.contains("timeout") && !seen.contains("denied") && !seen.contains("decodeError") {mark("cancel")}
+        if shown==nil && !seen.contains("timeout") && !seen.contains("denied") && !seen.contains("decodeError") && !seen.contains("captureError") {mark("cancel")}
+        if shown==nil {mark("outcome")}
         if ProcessInfo.processInfo.thermalState.rawValue>=2 {mark("thermal")}
         ended=true; clock?.cancel();flush()
     }

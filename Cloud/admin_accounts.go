@@ -273,6 +273,7 @@ func (g *gateway) accountDetail(w http.ResponseWriter, r *http.Request) {
 	}
 	var out struct {
 		adminRow
+		RelayToday, RouteWeek         *relayTotals `json:",omitempty"`
 		GiftPermanent, PaidPermanent  bool
 		LifetimeNumber                uint64
 		GrantUntil, SubscriptionUntil int64
@@ -284,6 +285,17 @@ func (g *gateway) accountDetail(w http.ResponseWriter, r *http.Request) {
 		c, e := person(t, u)
 		if e != nil {
 			return e
+		}
+		if who(r).Role == "owner" {
+			week, err := g.weekWatch(t, u)
+			if err != nil {
+				return err
+			}
+			out.RouteWeek = &week
+			out.RelayToday, e = g.relayTotals(t, u)
+			if e != nil {
+				return e
+			}
 		}
 		out.adminRow, e = rowFor(t, u, c)
 		if e != nil {

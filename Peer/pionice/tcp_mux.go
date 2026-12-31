@@ -45,9 +45,11 @@ type TCPMuxDefault struct {
 
 // TCPMuxParams are parameters for TCPMux.
 type TCPMuxParams struct {
-	Listener       net.Listener
-	Logger         logging.LeveledLogger
-	ReadBufferSize int
+	// Reject unknown first-packet usernames on per-session listeners.
+	RequireRegistration bool
+	Listener            net.Listener
+	Logger              logging.LeveledLogger
+	ReadBufferSize      int
 
 	// Maximum buffer size for write op. 0 means no write buffer, the write op will block until the whole packet is written
 	// if the write buffer is full, the subsequent write packet will be dropped until it has enough space.
@@ -296,6 +298,11 @@ func (m *TCPMuxDefault) handleConn(conn net.Conn) { //nolint:cyclop
 	m.mu.Lock()
 
 	packetConn, ok := m.getConn(ufrag, isIPv6, localAddr.IP)
+	if !ok && m.params.RequireRegistration {
+		m.mu.Unlock()
+		m.closeAndLogError(conn)
+		return
+	}
 	if !ok {
 		packetConn, err = m.createConn(ufrag, isIPv6, localAddr.IP, true)
 		if err != nil {

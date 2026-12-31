@@ -220,12 +220,29 @@ struct SpokenOnce {
 struct SpokenTurn {
   private var prefix = ""
   private var hypothesis = ""
+  private var holding = false
   private(set) var awaitingClip = false
   private(set) var finalized = false
   private(set) var revised = ContinuousClock.now
   var text: String {
     guard !prefix.isEmpty, !hypothesis.isEmpty else { return prefix + hypothesis }
     if prefix == hypothesis { return prefix }
+    if (holding || prefix.count >= 4) && hypothesis.hasPrefix(prefix) { return hypothesis }
+    // ASR clips can re-emit a few words at a boundary. Keep deliberate
+    // repetitions inside dictated content, numbers and short commands.
+    if !["输入", "打字", "写入", "记下", "搜索", "查找", "键入", "粘贴", "逐字", "原文"].contains(
+      where: prefix.contains)
+    {
+      let length = min(32, prefix.count, hypothesis.count - 1)
+      if length >= 4 {
+        for count in stride(from: length, through: 4, by: -1) {
+          let overlap = prefix.suffix(count)
+          if hypothesis.hasPrefix(overlap), overlap.allSatisfy({ $0.isLetter && !$0.isASCII }) {
+            return prefix + hypothesis.dropFirst(count)
+          }
+        }
+      }
+    }
     let space = prefix.last?.isASCII == true && hypothesis.first?.isASCII == true
     return prefix + (space ? " " : "") + hypothesis
   }
@@ -237,15 +254,35 @@ struct SpokenTurn {
     finalized = final
     if final {
       prefix = text
+      holding = false
       hypothesis = ""
       awaitingClip = false
     }
   }
-  var incomplete: Bool {
-    Command.fragment(text)
+  // Give a clearly unfinished request time to continue. Ambiguous endings such
+  // as 的 or 到 still use normal endpointing, so complete requests never stall.
+  var needsContinuation: Bool {
+    let s = Command.trim(text)
+    return [
+      "打开", "帮我打开", "我想", "帮我", "你能", "能不能", "你能帮我", "请帮我", "我想让你",
+      "把", "帮我把", "我想要", "给我把", "给我", "替我", "我想让你把",
+    ].contains(s)
       || [
-        "然后", "接着", "还有", "给我把", "我想让你", "我想要", "帮我", "给我", "替我", "那个", "改成", "换成", "变成", "找到",
-        "打开", "输入", "点击", "并且", "并在", "的时候", "就是", "挪到", "把", "在", "的", "到", "往", "让",
+        "然后", "接着", "并且", "并在", "给我把", "帮我把", "我想让你", "帮我打开", "帮我找到",
+        "请打开", "给我打开", "帮我点击", "改成", "换成", "不对", "说错了", "我说的是", "应该是",
+      ].contains(where: s.hasSuffix)
+  }
+  mutating func holdForContinuation() {
+    prefix = text
+    holding = true
+    hypothesis = ""
+    finalized = true
+  }
+  var incomplete: Bool {
+    needsContinuation || Command.fragment(text)
+      || [
+        "还有", "我想要", "帮我", "给我", "替我", "那个", "变成", "找到",
+        "打开", "输入", "点击", "的时候", "就是", "挪到", "把", "在", "的", "到", "往", "让",
       ].contains(where: text.hasSuffix)
   }
   func deadline(lastAudio: ContinuousClock.Instant?, cloud: Bool) -> ContinuousClock.Instant {

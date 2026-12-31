@@ -1,57 +1,202 @@
 import AppKit
 
+// A single non-activating, click-through panel, independent of the real pointer.
 @MainActor final class VirtualCursor {
   private let panel = NSPanel(
-    contentRect: NSRect(x: 0, y: 0, width: 86, height: 50),
+    contentRect: NSRect(x: 0, y: 0, width: 120, height: 100),
     styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+  private let activity = CAShapeLayer()
+  private let ripple = CAShapeLayer()
+  private let glow = CALayer()
+  private let tail = CAShapeLayer()
   private var hide: Task<Void, Never>?
   private var last: CGPoint?
+  private var sustained = false
+  private let tip = CGPoint(x: 36, y: 64)
+  private var reduce: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+  var visible: Bool { panel.isVisible }
+
   init() {
     panel.isOpaque = false
     panel.backgroundColor = .clear
     panel.ignoresMouseEvents = true
-    panel.level = .floating
+    panel.level = .statusBar
     panel.hidesOnDeactivate = false
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
     panel.hasShadow = false
-    let pointer = NSImageView(frame: NSRect(x: 0, y: 18, width: 30, height: 30))
-    pointer.image = NSImage(systemSymbolName: "cursorarrow", accessibilityDescription: "Pilot")
-    pointer.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 24, weight: .bold)
-    pointer.contentTintColor = .systemIndigo
+    let view = NSView(frame: NSRect(x: 0, y: 0, width: 120, height: 100))
+    view.wantsLayer = true
+    panel.contentView = view
+    guard let base = view.layer else { return }
+    let violet = NSColor(srgbRed: 0.51, green: 0.32, blue: 1, alpha: 1).cgColor
+    let aqua = NSColor(srgbRed: 0.26, green: 0.93, blue: 1, alpha: 1).cgColor
+    tail.lineCap = .round
+    tail.lineWidth = 3
+    tail.strokeColor = aqua
+    tail.fillColor = nil
+    tail.opacity = 0.52
+    base.addSublayer(tail)
+    activity.bounds = CGRect(x: 0, y: 0, width: 40, height: 40)
+    activity.position = tip
+    activity.path = CGPath(ellipseIn: activity.bounds, transform: nil)
+    activity.fillColor = nil
+    activity.lineWidth = 2.2
+    activity.lineCap = .round
+    activity.strokeColor = aqua
+    activity.strokeEnd = 0.32
+    activity.shadowColor = violet
+    activity.shadowOpacity = 0.85
+    activity.shadowRadius = 3
+    activity.shadowOffset = .zero
+    activity.isHidden = true
+    base.addSublayer(activity)
+    ripple.bounds = CGRect(x: 0, y: 0, width: 54, height: 54)
+    ripple.position = tip
+    ripple.path = CGPath(ellipseIn: ripple.bounds, transform: nil)
+    ripple.strokeColor = aqua
+    ripple.fillColor = NSColor.systemIndigo.withAlphaComponent(0.15).cgColor
+    ripple.lineWidth = 2.5
+    ripple.opacity = 0
+    base.addSublayer(ripple)
+    glow.frame = CGRect(x: 33, y: 43, width: 22, height: 22)
+    glow.backgroundColor = violet
+    glow.cornerRadius = 11
+    glow.shadowColor = violet
+    glow.shadowRadius = 10
+    glow.shadowOffset = .zero
+    glow.shadowOpacity = 1
+    glow.opacity = 0.45
+    base.addSublayer(glow)
+    let arrow = CAShapeLayer()
+    let path = CGMutablePath()
+    path.move(to: tip)
+    for p in [CGPoint(x: 41, y: 38), CGPoint(x: 47, y: 48), CGPoint(x: 59, y: 50)] {
+      path.addLine(to: p)
+    }
+    path.closeSubpath()
+    arrow.path = path
+    arrow.fillColor = violet
+    arrow.strokeColor = NSColor.white.cgColor
+    arrow.lineJoin = .round
+    arrow.lineWidth = 1.7
+    base.addSublayer(arrow)
     let tag = NSTextField(labelWithString: "Pilot")
-    tag.font = .systemFont(ofSize: 12, weight: .bold)
+    tag.font = .systemFont(ofSize: 12, weight: .semibold)
     tag.textColor = .white
     tag.alignment = .center
     tag.wantsLayer = true
-    tag.layer?.backgroundColor = NSColor.systemIndigo.cgColor
-    tag.layer?.cornerRadius = 7
-    tag.frame = NSRect(x: 19, y: 3, width: 44, height: 17)
-    panel.contentView?.addSubview(pointer)
-    panel.contentView?.addSubview(tag)
+    tag.layer?.backgroundColor =
+      NSColor(srgbRed: 0.20, green: 0.12, blue: 0.45, alpha: 0.95).cgColor
+    tag.layer?.cornerRadius = 9
+    tag.layer?.borderWidth = 1
+    tag.layer?.borderColor = NSColor.white.withAlphaComponent(0.42).cgColor
+    tag.frame = NSRect(x: 53, y: 23, width: 47, height: 19)
+    view.addSubview(tag)
+  }
+  private func place(_ point: CGPoint) {
+    panel.setFrameOrigin(CGPoint(x: point.x - tip.x, y: point.y - tip.y))
+    last = point
+    guard !panel.isVisible else { return }
+    panel.orderFrontRegardless()
+    if !reduce {
+      let breath = CABasicAnimation(keyPath: "opacity")
+      breath.fromValue = 0.24
+      breath.toValue = 0.68
+      breath.duration = 1.1
+      breath.autoreverses = true
+      breath.repeatCount = .infinity
+      glow.add(breath, forKey: "breath")
+    }
+  }
+  // Session lifetime is independent of any one push-to-talk utterance.
+  func begin(on screen: NSScreen? = nil) {
+    hide?.cancel()
+    sustained = true
+    var origin = last ?? NSEvent.mouseLocation
+    if let frame = screen?.visibleFrame, !frame.contains(origin) {
+      origin = CGPoint(x: frame.midX, y: frame.midY)
+    }
+    if !visible || last != origin { place(origin) }
+  }
+  var working: Bool { !activity.isHidden }
+  func work(_ enabled: Bool) {
+    guard enabled != working else { return }
+    activity.isHidden = !enabled
+    activity.removeAllAnimations()
+    guard enabled, !reduce else { return }
+    let orbit = CABasicAnimation(keyPath: "transform.rotation.z")
+    orbit.fromValue = 0
+    orbit.toValue = -2 * Double.pi
+    orbit.duration = 1.05
+    orbit.repeatCount = .infinity
+    activity.add(orbit, forKey: "planning")
+  }
+  func finish() {
+    work(false)
+    sustained = false
+    hide?.cancel()
+    guard visible else { return }
+    hide = Task { [weak self] in
+      do { try await Task.sleep(for: .milliseconds(1450)) } catch { return }
+      guard let self, !self.sustained, !Task.isCancelled else { return }
+      self.stop()
+    }
+  }
+  func clicked() {
+    guard visible else { return }
+    let pulse = CAAnimationGroup()
+    let fade = CABasicAnimation(keyPath: "opacity")
+    fade.fromValue = 1
+    fade.toValue = 0
+    let expand = CABasicAnimation(keyPath: "transform.scale")
+    expand.fromValue = 0.25
+    expand.toValue = 1
+    pulse.animations = reduce ? [fade] : [fade, expand]
+    pulse.duration = 0.39
+    pulse.timingFunction = CAMediaTimingFunction(name: .easeOut)
+    ripple.add(pulse, forKey: "press")
   }
   func move(_ point: CGPoint) async throws {
     try Task.checkCancellation()
     hide?.cancel()
-    let start = last ?? CGPoint(x: point.x - 64, y: point.y + 40)
-    let steps = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 1 : 11
+    let start = last ?? NSEvent.mouseLocation
+    let distance = hypot(start.x - point.x, start.y - point.y)
+    // Smoothstep distributes motion across visible frames even on a 30 Hz stream.
+    let steps = reduce || distance < 2 ? 1 : min(15, max(7, Int(distance / 84) + 7))
+    defer {
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      tail.path = nil
+      CATransaction.commit()
+    }
     for i in 1...steps {
       try Task.checkCancellation()
-      let t = 1 - pow(1 - Double(i) / Double(steps), 3)
+      let u = Double(i) / Double(steps)
+      let t = u * u * (3 - 2 * u)
       let p = CGPoint(x: start.x + (point.x - start.x) * t, y: start.y + (point.y - start.y) * t)
-      panel.setFrameTopLeftPoint(NSPoint(x: p.x - 6, y: p.y + 4))
-      if i == 1 { panel.orderFrontRegardless() }
-      last = p
-      try await Task.sleep(for: .milliseconds(14))
+      if !reduce, let last {
+        let path = CGMutablePath()
+        let f = min(1, 30 / max(1, hypot(last.x - p.x, last.y - p.y)))
+        path.move(to: tip)
+        path.addLine(to: CGPoint(x: tip.x + (last.x - p.x) * f, y: tip.y + (last.y - p.y) * f))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        tail.path = path
+        CATransaction.commit()
+      }
+      place(p)
+      if i < steps { try await Task.sleep(for: .milliseconds(10)) }
     }
-    hide = Task {
-      try? await Task.sleep(for: .milliseconds(1150))
-      if !Task.isCancelled { self.stop() }
-    }
+    if !sustained { finish() }
   }
   func stop() {
     hide?.cancel()
     hide = nil
     last = nil
+    sustained = false
+    work(false)
+    glow.removeAllAnimations()
+    ripple.removeAllAnimations()
     panel.orderOut(nil)
   }
 }
@@ -176,6 +321,7 @@ import AppKit
     switch action {
     case .move: return "指针已就位"
     case .click(let name):
+      cursor.clicked()
       if v === text {
         window.makeFirstResponder(text)
         return "已定位输入框"

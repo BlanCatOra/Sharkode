@@ -18,11 +18,33 @@ struct RelayPlayback {
     }
 }
 
+// Match the Android input lane. Expand only after three consistently
+// delayed receipts. Fast paths retain the original three slots.
+struct MotionWindow {
+    private var samples = [0.0,0.0,0.0]
+    private var next = 0
+    private var baseline:Double { min(samples[0],samples[1],samples[2]) }
+    var limit:Int { min(8,max(3,1+Int(baseline / 0.033))) }
+    mutating func record(_ elapsed:Double) {
+        samples[next] = elapsed > 0 && elapsed <= 0.350 ? elapsed : 0
+        next = (next+1)%samples.count
+    }
+    func shouldWait(count:Int,bytes:Int,oldestAge:Double)->Bool {
+        // Keep the byte ceiling even on high RTT. Do not grow an unbounded
+        // video queue when feedback stops or the network deteriorates.
+        count >= limit || bytes >= 56*1024 || oldestAge >= min(0.35,max(0.18,baseline+0.06))
+    }
+}
+
 // Back off quickly on congested relay paths. Recover gradually only while
 // acknowledgements continue to arrive, never just because the screen is idle.
 struct RelayVideoBudget {
     private(set) var rate: Int
-    private let ceiling: Int
+    private var ceiling: Int
+    mutating func applyEconomyHint() {
+        ceiling = 550_000
+        rate = min(rate, ceiling)
+    }
     init(automatic: Bool = true) {
         rate = automatic ? 900_000 : 1_200_000
         ceiling = automatic ? 1_050_000 : 1_650_000
@@ -51,9 +73,10 @@ private enum PreviewMessage: Codable {
 }
 
 private extension Gesture {
-    var isPreviewInput: Bool {
+    func isPreviewInput(localPointer: Bool) -> Bool {
         switch self {
-        case .padRelative, .pointerMove, .click, .scrollPixels, .scrollToBottom: return true
+        case .padWheel, .padDouble, .secondaryClick: return localPointer
+        case .padRelative, .pointerMove, .click, .scrollPixels: return true
         default: return false
         }
     }
@@ -113,14 +136,16 @@ final class PreviewPublisher {
 
     func stop() { task?.cancel(); wire?.close(); wire = nil; task = nil }
 
-    func start(window: String, quality:RemoteQuality = .auto, session: UUID, pairing: Pairing, account: CloudAccount,
+    func start(window: String, localPointer:Bool = false, quality:RemoteQuality = .auto, session: UUID, pairing: Pairing, account: CloudAccount,
                handle: @escaping @MainActor (Request) async -> Reply) throws {
         stop()
         let channel = try PreviewWire(account: account, pairing: pairing, session: session, host: true)
         wire = channel
         task = Task {
             let stream = PublisherSession(channel: channel, window: window, handle: handle)
-            await PeerCapture.$quality.withValue(quality) { await stream.run() }
+            await PeerCapture.$localPointer.withValue(localPointer) {
+                await PeerCapture.$quality.withValue(quality) { await stream.run() }
+            }
         }
     }
 
@@ -153,7 +178,7 @@ final class PreviewPublisher {
                 case .seen(let time):
                     if time.isFinite { lastSeen = max(lastSeen, time) }
                 case .input(let action):
-                    guard action.gesture.isPreviewInput, frameIDs[action.frame] != nil else {
+                    guard action.gesture.isPreviewInput(localPointer:PeerCapture.localPointer), frameIDs[action.frame] != nil else {
                         try await channel.send(.receipt(action.id, "请在新画面上操作。")); continue
                     }
                     let reply = await handle(.control(action))
@@ -169,19 +194,29 @@ final class PreviewPublisher {
             var stillAt = Date.distantPast
             var lastSent = Date.distantPast
             var outstanding: [(stamp:Double, bytes:Int, sent:Double)] = []
-            var budget = RelayVideoBudget(automatic: PeerCapture.quality == .auto)
+            var pacing = MotionWindow()
+            let automatic = PeerCapture.quality == .auto
+            var budget = RelayVideoBudget(automatic: automatic)
+            var awaitingProfile = automatic
             while !Task.isCancelled {
                 guard Date().timeIntervalSince(lastContact) < 8 else { return }
+                if awaitingProfile, let response = channel.socket.response as? HTTPURLResponse {
+                    if response.value(forHTTPHeaderField: "X-Sharkode-Relay-Profile") == "economy" {
+                        budget.applyEconomyHint()
+                    }
+                    awaitingProfile = false
+                }
                 let tick = ProcessInfo.processInfo.systemUptime
                 if let ack = outstanding.last(where:{ $0.stamp <= lastSeen }) {
+                    pacing.record(tick-ack.sent)
                     budget.observe(seconds:tick-ack.sent,now:tick)
                     outstanding.removeAll { $0.stamp <= lastSeen }
                 }
                 // Bound queued encoded data as well as packet count. A large
                 // keyframe should not carry several stale batches behind it.
                 if let oldest = outstanding.first,
-                   outstanding.count >= 3 || outstanding.reduce(0,{ $0+$1.bytes }) >= 56*1024 ||
-                    tick-oldest.sent >= 0.18 {
+                   pacing.shouldWait(count:outstanding.count, bytes:outstanding.reduce(0,{ $0+$1.bytes }),
+                                     oldestAge:tick-oldest.sent) {
                     try await Task.sleep(for:.milliseconds(4))
                     continue
                 }
@@ -224,44 +259,110 @@ final class PreviewPublisher {
     }
 }
 
+// One deadline covers both the WebSocket write and its receipt. Async sends
+// can stall while incoming video stays healthy, so the media watchdog alone
+// cannot release input waiters. Never replay a command of uncertain outcome.
+@MainActor
+final class RelayInputQueue {
+    private final class Entry {
+        let continuation: CheckedContinuation<Void, Error>
+        var writer: Task<Void, Never>?
+        var timer: Task<Void, Never>?
+        init(_ continuation: CheckedContinuation<Void, Error>) { self.continuation = continuation }
+    }
+    private var entries: [UUID: Entry] = [:]
+    private let closeWire: () -> Void
+    private var closed = false
+
+    init(close: @escaping () -> Void) { closeWire = close }
+
+    func send(_ id: UUID, awaitReceipt: Bool, timeout: Duration = .seconds(3),
+              write: @escaping @MainActor () async throws -> Void) async throws {
+        try Task.checkCancellation()
+        guard !closed, entries[id] == nil else { throw LinkError("实时连接不可用。") }
+        let deadline = ContinuousClock.now + timeout
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let entry = Entry(continuation)
+                entries[id] = entry
+                entry.timer = Task {
+                    do { try await Task.sleep(until: deadline, clock: .continuous) }
+                    catch { return }
+                    abort(id, LinkError("电脑未及时确认操作，请查看当前画面。"))
+                }
+                entry.writer = Task {
+                    do {
+                        try Task.checkCancellation()
+                        try await write()
+                        guard let pending = entries[id], !Task.isCancelled else { return }
+                        pending.writer = nil
+                        if !awaitReceipt { finish(id) }
+                    } catch {
+                        if !Task.isCancelled { close(error) }
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in self.abort(id, CancellationError()) }
+        }
+    }
+
+    private func abort(_ id: UUID, _ error: Error) {
+        guard let entry = entries[id] else { return }
+        // Interrupt an outstanding socket write. A late receipt alone does
+        // not require tearing down an otherwise healthy video stream.
+        if entry.writer != nil { close(error) }
+        else { finish(id, error) }
+    }
+
+    func finish(_ id: UUID, _ error: Error? = nil) {
+        guard let entry = entries.removeValue(forKey: id) else { return }
+        entry.timer?.cancel()
+        entry.writer?.cancel()
+        if let error { entry.continuation.resume(throwing: error) }
+        else { entry.continuation.resume() }
+    }
+
+    func close(_ error: Error = LinkError("实时连接已断开。")) {
+        guard !closed else { return }
+        closed = true
+        closeWire()
+        for id in Array(entries.keys) { finish(id, error) }
+    }
+}
+
 @MainActor
 final class PreviewViewer {
     private static var viewers = [UUID: PreviewViewer]()
     private let channel: PreviewWire
-    private var pending: [UUID: CheckedContinuation<Void, Error>] = [:]
+    private lazy var inputs = RelayInputQueue { [channel] in channel.close() }
     private var prefix: [DesktopFrame] = []
-    private var pendingMoves = Set<UUID>()
+    private var pendingMoves = [UUID:Double]()
+    private var motionWindow = MotionWindow()
     private var lastMedia = ContinuousClock.now
+    private var mediaExpired = false
     private var relativeInput = false
+    private var localPointer = false
     private var displayedIDs = Set<UUID>()
     private var recentIDs: [UUID] = []
 
     static func input(_ action: DesktopAction, device: UUID?) async throws -> Bool {
-        guard action.gesture.isPreviewInput, let device, let viewer = viewers[device], viewer.displayedIDs.contains(action.frame) else { return false }
+        guard let device, let viewer = viewers[device], action.gesture.isPreviewInput(localPointer:viewer.localPointer), viewer.displayedIDs.contains(action.frame) else { return false }
         if case .padRelative = action.gesture, !viewer.relativeInput { return false }
-        if (action.gesture.isPointerMotion || action.gesture.isContinuousDelta), viewer.pendingMoves.count < 3 {
-            viewer.pendingMoves.insert(action.id)
-            do {try await viewer.channel.send(.input(action))}
-            catch {viewer.pendingMoves.remove(action.id);throw error}
+        if (action.gesture.isPointerMotion || action.gesture.isContinuousDelta), viewer.pendingMoves.count < viewer.motionWindow.limit {
+            viewer.pendingMoves[action.id]=ProcessInfo.processInfo.systemUptime
+            do {
+                try await viewer.inputs.send(action.id, awaitReceipt: false) { [channel = viewer.channel] in
+                    try await channel.send(.input(action))
+                }
+            }
+            catch {viewer.pendingMoves.removeValue(forKey:action.id);throw error}
             return true
         }
-        try await viewer.sendInput(action)
-        return true
-    }
-
-    private func sendInput(_ action: DesktopAction) async throws {
-        try await withCheckedThrowingContinuation { continuation in
-            pending[action.id] = continuation
-            Task {
-                do {
-                    try await channel.send(.input(action))
-                    try await Task.sleep(for: .seconds(3))
-                    if let wait = pending.removeValue(forKey:action.id) {
-                        wait.resume(throwing:LinkError("电脑未及时确认操作，请查看当前画面。"))
-                    }
-                } catch { channel.close() }
-            }
+        try await viewer.inputs.send(action.id, awaitReceipt: true) { [channel = viewer.channel] in
+            try await channel.send(.input(action))
         }
+        return true
     }
 
     init(account: CloudAccount, pairing: Pairing, session: UUID) throws {
@@ -278,32 +379,48 @@ final class PreviewViewer {
         }
     }
     #endif
-    func close() { channel.close() }
+    func close() { inputs.close() }
 
-    func consume(_ yield: (Snapshot) async throws -> Void) async throws {
+    private func nextMessage() async throws -> PreviewMessage {
+        do {return try await channel.receive()}
+        catch {
+            try Task.checkCancellation()
+            // Closing a stalled socket often reports cancellation. Distinguish
+            // the media deadline from a user leaving or changing windows.
+            if mediaExpired {throw URLError(.timedOut)}
+            throw error
+        }
+    }
+
+    func consume(expectedInstance:UUID? = nil, _ yield: (Snapshot) async throws -> Void) async throws {
         guard let device = channel.pairing.device else { return }
         Self.viewers[device] = self
         defer {
-            channel.close()
+            inputs.close()
             if Self.viewers[device] === self { Self.viewers[device] = nil }
-            for wait in pending.values { wait.resume(throwing: LinkError("实时连接已断开。")) }
-            pending.removeAll(); pendingMoves.removeAll()
+            pendingMoves.removeAll()
         }
         // A socket can still receive receipts after its video publisher has stalled.
+        var playback = RelayPlayback()
         lastMedia = .now
         let watchdog = Task { @MainActor in
             while !Task.isCancelled {
                 do { try await Task.sleep(for:.seconds(1)) } catch {return}
-                if lastMedia.duration(to:.now) >= .seconds(6) { channel.close();return }
+                if lastMedia.duration(to:.now) >= .seconds(6) { mediaExpired=true;channel.close();return }
             }
         }
         defer {watchdog.cancel()}
         var awaitingKeyframeSince: ContinuousClock.Instant?
         try await withTaskCancellationHandler {
             while !Task.isCancelled {
-                switch try await channel.receive() {
+                switch try await nextMessage() {
                 case .frames(var state):
                     guard let last = state.frame, let time = last.sampledAt else { throw LinkError("实时画面无效。") }
+                    guard time.isFinite else {throw LinkError("实时画面无效。")}
+                    if let expectedInstance, state.instance != expectedInstance {
+                        throw URLError(.networkConnectionLost)
+                    }
+                    localPointer = last.pointer != nil
                     relativeInput = state.hostPlatform != "windows" || state.relayRelativePad == true
                     let frames = (state.motionFrames ?? []) + [last]
                     for frame in frames {
@@ -323,27 +440,31 @@ final class PreviewViewer {
                             // Acknowledge skipped batches so the host can send the next keyframe.
                             let since = awaitingKeyframeSince ?? .now
                             awaitingKeyframeSince = since
-                            if since.duration(to:.now) > .seconds(5) { throw LinkError("等待视频关键帧超时。") }
+                            if since.duration(to:.now) > .seconds(5) { throw URLError(.timedOut) }
                             try await channel.send(.seen(time))
                             continue
                         }
                         // Restore the decoder prefix locally: AsyncStream may drop a batch.
                         state.motionFrames = Array(prefix.dropLast())
                     }
+                    // A pre-video still or repeated timestamp is not progress.
+                    // Acknowledge it without keeping a stalled stream alive.
+                    if expectedInstance != nil && !playback.accept(last) {
+                        try await channel.send(.seen(time))
+                        continue
+                    }
                     lastMedia = .now
                     awaitingKeyframeSince=nil
                     try await yield(state)
                     try await channel.send(.seen(time))
                 case .receipt(let id, let error):
-                    if pendingMoves.remove(id) != nil {
+                    if let sent=pendingMoves.removeValue(forKey:id) {
+                        motionWindow.record(error == nil ? ProcessInfo.processInfo.systemUptime-sent : 0)
                         // A rejected preview token must not be retried against a new window.
                         if error != nil { displayedIDs.removeAll(); recentIDs.removeAll() }
                         continue
                     }
-                    if let continuation = pending.removeValue(forKey: id) {
-                        if let error { continuation.resume(throwing: LinkError(error)) }
-                        else { continuation.resume() }
-                    }
+                    inputs.finish(id, error.map { LinkError($0) })
                 default: throw LinkError("实时画面格式无效。")
                 }
             }

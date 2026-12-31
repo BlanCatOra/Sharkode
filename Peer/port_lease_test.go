@@ -13,12 +13,12 @@ import (
 
 func TestLocalOnlyGrant(t *testing.T) {
 	SetMappingAllowed(false)
-	if newPortSession() != nil {
+	if newPortSession(false) != nil {
 		t.Fatal("default grant")
 	}
 	SetMappingAllowed(true)
 	defer SetMappingAllowed(false)
-	one, two := newPortSession(), newPortSession()
+	one, two := newPortSession(false), newPortSession(false)
 	defer one.release()
 	if !one.reserve() || two.reserve() {
 		t.Fatal("only one port may be mapped")
@@ -92,6 +92,12 @@ func TestShortPortLease(t *testing.T) {
 				t.Fatal("unverified mapping")
 			}
 			b := <-got
+			if mode == "closed" {
+				if b != nil {
+					t.Fatal("unexpected mapping after cancellation")
+				}
+				return
+			}
 			if len(b) != 60 || binary.BigEndian.Uint32(b[4:]) != 0 || b[24] != 43 || binary.BigEndian.Uint16(b[40:]) != 54321 {
 				t.Fatal("missing targeted delete")
 			}
@@ -102,7 +108,7 @@ func TestShortPortLease(t *testing.T) {
 // Virtual time exercises renewal, a reboot, a changed mapping and a socket
 // closing mid-lease without touching a physical router or waiting 45 seconds.
 func TestMappingLifecycle(t *testing.T) {
-	for _, mode := range []string{"socket", "failure", "reboot", "remap", "normal"} {
+	for _, mode := range []string{"socket", "failure", "reboot", "remap", "normal", "lost-renewal"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
@@ -148,6 +154,12 @@ func TestMappingLifecycle(t *testing.T) {
 						}
 						return
 					}
+					if mode == "lost-renewal" && i == 1 {
+						var retry [60]byte
+						if _, err := io.ReadFull(r, retry[:]); err != nil || retry != buf {
+							t.Fatalf("bad renewal retry %x %v", retry, err)
+						}
+					}
 					b[1] = 129
 					epoch := 500 + 45*i
 					if mode == "reboot" && i == 1 {
@@ -160,7 +172,7 @@ func TestMappingLifecycle(t *testing.T) {
 					if _, e := r.Write(b); e != nil {
 						t.Fatal(e)
 					}
-					if i == 1 && mode == "normal" {
+					if i == 1 && (mode == "normal" || mode == "lost-renewal") {
 						synctest.Wait()
 						cancel()
 					}
@@ -169,4 +181,64 @@ func TestMappingLifecycle(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestFirstMappingGrant(t *testing.T) {
+	SetMappingAllowed(false)
+	defer SetMappingAllowed(false)
+	SetInitialMappingAllowed(true)
+	SetMappingAllowed(true)
+	if newPortSession(true) != nil {
+		t.Fatal("implicit first mapping")
+	}
+	SetInitialMappingAllowed(true)
+	first, stale := newPortSession(true), newPortSession(true)
+	defer stale.cancel()
+	if first == nil || !first.reserve() {
+		t.Fatal("missing first lease")
+	}
+	defer first.release()
+	SetInitialMappingAllowed(false)
+	if first.ctx.Err() == nil {
+		t.Fatal("first lease retained")
+	}
+	first.release()
+	SetInitialMappingAllowed(true)
+	if stale.reserve() {
+		t.Fatal("stale first grant")
+	}
+	SetInitialMappingAllowed(false)
+	retry := newPortSession(false)
+	if retry == nil || !retry.reserve() {
+		t.Fatal("lost retry permission")
+	}
+	defer retry.release()
+	defer retry.cancel()
+}
+
+func TestHostFirstLeaseSelection(t *testing.T) {
+	SetMappingAllowed(false)
+	defer SetMappingAllowed(false)
+	SetMappingAllowed(true)
+	const primary = "stun:gateway.example.invalid:443"
+	hint := "\r\n" + trickleAttribute
+	check := func(server, offer string, want bool) {
+		t.Helper()
+		link, err := NewAnswerLink(server, offer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer link.Close()
+		if (link.network.lease != nil) != want {
+			t.Fatal("unexpected mapping permission", server, offer)
+		}
+	}
+	check(primary, hint, false)
+	check(primary, hint+retryAttribute, true)
+	SetInitialMappingAllowed(true)
+	check(primary, hint, true)
+	check(primary, "", false)
+	check("stun:custom.example:443", hint, false)
+	SetMappingAllowed(false)
+	check(primary, hint, false)
 }

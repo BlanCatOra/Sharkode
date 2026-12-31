@@ -11,6 +11,10 @@ import (
 type ratio struct{ Hits, Eligible int }
 type remoteCohort struct{ D1, D7, D30 ratio }
 type growthDay struct {
+	DailyPayers                                                                 int
+	CNYCents                                                                    *int64
+	RateDate, RateSource                                                        string
+	missingCurrency                                                             bool
 	Remote                                                                      remoteCohort
 	Date                                                                        string
 	Registered, Invited, Activated, InvitedPaid, PaidOrders, Renewals, Lifetime int
@@ -55,6 +59,7 @@ func (g *gateway) growth(span int, end, now time.Time) (growthReport, error) {
 	err = g.biz.db.View(func(t *bolt.Tx) error {
 		paid := map[string][]consoleRecord{}
 		period := map[string]bool{}
+		dailyPayers := map[[2]string]bool{}
 		undated := map[string]bool{}
 		collect := func(x consoleRecord) {
 			if x.State != "valid" || x.Source == "gift" || x.Reason == "ENTITLEMENT" || x.Price == nil || *x.Price <= 0 || x.User == "" || x.User == "待关联账号" {
@@ -73,9 +78,16 @@ func (g *gateway) growth(span int, end, now time.Time) (growthReport, error) {
 			paid[x.User] = append(paid[x.User], x)
 			if row := day(bizDate(*at)); row != nil {
 				period[x.User] = true
+				k := [2]string{row.Date, x.User}
+				if !dailyPayers[k] {
+					row.DailyPayers++
+					dailyPayers[k] = true
+				}
 				row.PaidOrders++
 				if x.Currency != "" {
 					row.Gross[x.Currency] += *x.Price
+				} else {
+					row.missingCurrency = true
 				}
 				if x.Reason == "RENEWAL" {
 					row.Renewals++
@@ -179,6 +191,17 @@ func (g *gateway) growth(span int, end, now time.Time) (growthReport, error) {
 			return nil
 		})
 	})
+	primary, backup := g.fx.Load(), g.fxBackup.Load()
+	for i := range r.Days {
+		d := &r.Days[i]
+		if d.PaidOrders == 0 {
+			d.CNYCents = new(int64)
+			continue
+		}
+		a := transactionSummary{Amounts: d.Gross, Positive: d.PaidOrders, MissingCurrency: d.missingCurrency}
+		a.convertAvailable(primary, backup, now)
+		d.CNYCents, d.RateDate, d.RateSource = a.CNYCents, a.RateDate, a.RateSource
+	}
 	return r, err
 }
 

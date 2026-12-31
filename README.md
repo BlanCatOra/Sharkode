@@ -152,6 +152,10 @@ This produces the x64 host executable. Supply WebView2 and the video helper sepa
 
 <a id="en-configure"></a>
 
+## Sharkode Pilot
+
+[Set up and test Pilot](Experiments/Pilot/README.md) on a Mac host. Connect a paired phone directly to the main display. Voice commands use your own speech and model configuration. Pilot and Skydive share the mobile access policy.
+
 ## Connect to your own services
 
 Locate placeholders for service addresses, download checks and update keys.
@@ -193,6 +197,20 @@ The sharks on the cover come from the app’s ASCII scene. Here are the projects
 | [Sparkle](https://github.com/sparkle-project/Sparkle) | macOS updates. [License](ThirdParty/Sparkle-LICENSE) |
 | [Tailscale](https://github.com/tailscale/tailscale) · tsnet | Embedded Android tailnet node that does not occupy the system VPN slot. [Notices](ThirdParty/Peer-NOTICES.txt) · [BSD-3-Clause](https://github.com/tailscale/tailscale/blob/main/LICENSE) |
 | [Apache ECharts](https://github.com/apache/echarts) · [Tom Select](https://github.com/orchidjs/tom-select) | Charts and filters for the admin console. [Assets and licenses](Web/console-kit/vendor/) |
+
+## Community contributors
+
+| Contributor | Contribution |
+| --- | --- |
+| [BlanCat (@BlanCatOra)](https://github.com/BlanCatOra) | [#2](https://github.com/challmy/Sharkode/pull/2) · Embedded Tailscale for Android and connection tests. Available on the [experimental branch](https://github.com/challmy/Sharkode/tree/experimental/tailscale) only. |
+| [Kerwin (@JinHaocong)](https://github.com/JinHaocong) | [#62](https://github.com/challmy/Sharkode/pull/62) · Manual IPv4, IPv6 and DDNS endpoints for iOS, shared ICE support and connection tests.  [#66](https://github.com/challmy/Sharkode/pull/66) · System VPN routing and loopback delivery |
+| [@otaku-8bit](https://github.com/otaku-8bit) | [#63](https://github.com/challmy/Sharkode/pull/63) · [#64](https://github.com/challmy/Sharkode/pull/64) · Android magnifier and landscape pointer controls · [#65](https://github.com/challmy/Sharkode/pull/65) · [#72](https://github.com/challmy/Sharkode/pull/72) · [#73](https://github.com/challmy/Sharkode/pull/73) · Fullscreen controls, task notifications and forwarding |
+| [@snuffpic](https://github.com/snuffpic) | [#60](https://github.com/challmy/Sharkode/pull/60) · Agent Hub session filtering design · [#76](https://github.com/challmy/Sharkode/pull/76) · [#77](https://github.com/challmy/Sharkode/pull/77) · [#78](https://github.com/challmy/Sharkode/pull/78) · [#79](https://github.com/challmy/Sharkode/pull/79) · Process, gateway, capture and account fixes |
+| [@Ab1Nxx](https://github.com/Ab1Nxx) | [#69](https://github.com/challmy/Sharkode/pull/69) · Settings edge swipe |
+| [@Ysev7n](https://github.com/Ysev7n) | [#70](https://github.com/challmy/Sharkode/pull/70) · Read-only Canvas sessions on Windows · [#75](https://github.com/challmy/Sharkode/pull/75) · Submission and approval checks |
+| [@tanlei888](https://github.com/tanlei888) | [#80](https://github.com/challmy/Sharkode/pull/80) · Read-only local Codex history on Windows |
+| [山川 (@shanchuan1)](https://github.com/shanchuan1) | [#57](https://github.com/challmy/Sharkode/pull/57) · Bilingual pull request template and issue chooser. |
+| [@FuzzyLogic112](https://github.com/FuzzyLogic112) | [#58](https://github.com/challmy/Sharkode/pull/58) · Aligned the Chinese and English contribution guides. |
 
 ## Contact and contributing
 
@@ -354,6 +372,10 @@ mkdir -p build
 
 <a id="configure"></a>
 
+## Sharkode Pilot
+
+在 Mac 上配置模型及权限，手机直连主屏幕后选择 Pilot。移动端与 Skydive 共用权益开关。参见 [Pilot 配置和测试](Experiments/Pilot/README.md)。
+
 ## 接入自建服务
 
 先找到服务地址、下载校验规则与更新公钥占位符。
@@ -395,6 +417,20 @@ git grep -n -E 'example[.]invalid|gateway.*example.*invalid|192[.]0[.]2[.]45|REP
 | [Sparkle](https://github.com/sparkle-project/Sparkle) | macOS 应用更新。[许可文件](ThirdParty/Sparkle-LICENSE) |
 | [Tailscale](https://github.com/tailscale/tailscale) · tsnet | Android 应用内嵌 tailnet 节点，不占用系统 VPN 槽位。[依赖声明](ThirdParty/Peer-NOTICES.txt) · [BSD-3-Clause](https://github.com/tailscale/tailscale/blob/main/LICENSE) |
 | [Apache ECharts](https://github.com/apache/echarts) · [Tom Select](https://github.com/orchidjs/tom-select) | 管理后台的趋势图和筛选控件。[第三方资源与许可](Web/console-kit/vendor/) |
+
+## 社区贡献者
+
+| 贡献者 | 贡献内容 |
+| --- | --- |
+| [BlanCat (@BlanCatOra)](https://github.com/BlanCatOra) | [#2](https://github.com/challmy/Sharkode/pull/2) · Android 内置 Tailscale 与连接测试，目前仅在[实验分支](https://github.com/challmy/Sharkode/tree/experimental/tailscale)提供。 |
+| [Kerwin (@JinHaocong)](https://github.com/JinHaocong) | [#62](https://github.com/challmy/Sharkode/pull/62) · iOS 手动直连地址、共享 ICE 连接能力和连通性测试，支持 IPv4、IPv6 与动态域名。  [#66](https://github.com/challmy/Sharkode/pull/66) · 系统 VPN 选路和 Mac 回环接收 |
+| [@otaku-8bit](https://github.com/otaku-8bit) | [#63](https://github.com/challmy/Sharkode/pull/63) · [#64](https://github.com/challmy/Sharkode/pull/64) · Android 局部放大镜与横屏触摸板 · [#65](https://github.com/challmy/Sharkode/pull/65) · [#72](https://github.com/challmy/Sharkode/pull/72) · [#73](https://github.com/challmy/Sharkode/pull/73) · 全屏工具、多任务通知、选文转发 |
+| [@snuffpic](https://github.com/snuffpic) | [#60](https://github.com/challmy/Sharkode/pull/60) · Agent Hub 会话过滤设计参考 · [#76](https://github.com/challmy/Sharkode/pull/76) · [#77](https://github.com/challmy/Sharkode/pull/77) · [#78](https://github.com/challmy/Sharkode/pull/78) · [#79](https://github.com/challmy/Sharkode/pull/79) · 进程执行、网关、编码及连接池优化 |
+| [@Ab1Nxx](https://github.com/Ab1Nxx) | [#69](https://github.com/challmy/Sharkode/pull/69) · 设置页边缘滑动返回 |
+| [@Ysev7n](https://github.com/Ysev7n) | [#70](https://github.com/challmy/Sharkode/pull/70) · Windows Canvas 本地会话只读支持 · [#75](https://github.com/challmy/Sharkode/pull/75) · 消息回执与审批校验 |
+| [@tanlei888](https://github.com/tanlei888) | [#80](https://github.com/challmy/Sharkode/pull/80) · Windows 本地 Codex 历史会话只读访问 |
+| [山川 (@shanchuan1)](https://github.com/shanchuan1) | [#57](https://github.com/challmy/Sharkode/pull/57) · 双语 PR 模板与 Issue 分类入口。 |
+| [@FuzzyLogic112](https://github.com/FuzzyLogic112) | [#58](https://github.com/challmy/Sharkode/pull/58) · 补齐并对齐中英文贡献指南。 |
 
 ## 联系作者
 

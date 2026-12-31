@@ -60,6 +60,7 @@ func localPanel(cloud *profile, h *host) (string, error) {
 	var invitation *url.URL
 	var problem string
 	revision := 0
+	monitorLid(func() { mu.Lock(); revision++; mu.Unlock() })
 	var links [2]atomic.Int32
 	presence := func() (string, string) {
 		switch {
@@ -85,10 +86,10 @@ func localPanel(cloud *profile, h *host) (string, error) {
 		wakeMode = cloud.Wake
 	}
 	wake <- wakeMode
-	var temporaryMapping bool
+	var temporaryMapping, initialMapping bool
 	var apply func(*profile)
 	apply = func(p *profile) {
-		temporaryMapping = false
+		temporaryMapping, initialMapping = false, false
 		peer.SetMappingAllowed(false)
 		if worker != nil {
 			worker()
@@ -101,12 +102,14 @@ func localPanel(cloud *profile, h *host) (string, error) {
 		if allowed {
 			temporaryMapping = sharingPreference("temporary-mapping")
 			peer.SetMappingAllowed(temporaryMapping)
+			initialMapping = temporaryMapping && sharingPreference("initial-mapping")
+			peer.SetInitialMappingAllowed(initialMapping)
 			ctx, cancel := context.WithCancel(context.Background())
 			peer := &peerSession{}
 			worker = func() { cancel(); peer.stop() }
 			if reader, ok := h.desktop.(watchReader); ok {
 				workers.Add(1)
-				go func() { defer workers.Done(); p.watchLoop(ctx, reader) }()
+				go func() { defer workers.Done(); p.watchLoop(ctx, canvasWatcher{reader, h}) }()
 			}
 			for i := range links {
 				links[i].Store(0)
@@ -293,7 +296,7 @@ func localPanel(cloud *profile, h *host) (string, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		label, tone := presence()
-		json.NewEncoder(w).Encode(map[string]any{"revision": revision, "status": panelText(language, label), "tone": tone, "bound": cloud != nil, "privacy": h.privacySettings()})
+		json.NewEncoder(w).Encode(map[string]any{"revision": revision, "status": panelText(language, label), "tone": tone, "bound": cloud != nil, "privacy": h.privacySettings(), "pilotLast": h.sky.pilot.lastStatus()})
 	})
 	mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -310,15 +313,17 @@ func localPanel(cloud *profile, h *host) (string, error) {
 				http.Error(w, "操作来源无效。请返回 Sharkode 主窗口重试。", http.StatusForbidden)
 				return
 			}
-			r.Body = http.MaxBytesReader(w, r.Body, 1024)
+			r.Body = http.MaxBytesReader(w, r.Body, 8192)
 			if err := r.ParseForm(); err != nil {
-				w.WriteHeader(400)
+				http.Error(w, "表单过长或格式不正确，请检查后重试。", 400)
 				return
 			}
 			switch r.PostFormValue("action") {
-			case "open-update":
+			case "open-update", "vb-download":
 				target := productionServer + "/#downloads"
-				if packagedForUpdates() {
+				if r.PostFormValue("action") == "vb-download" {
+					target = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip"
+				} else if packagedForUpdates() {
 					arch := "x64"
 					if runtime.GOARCH == "arm64" {
 						arch = "arm64"
@@ -333,16 +338,64 @@ func localPanel(cloud *profile, h *host) (string, error) {
 				go cmd.Wait()
 				w.WriteHeader(204)
 				return
-			case "temporary-mapping":
+			case "canvas-allowed", canvasExtra, canvasClaude, canvasHistory, canvasACP, canvasACPWrite, "canvas-consent":
+				if cloud == nil || !cloud.Allowed {
+					w.WriteHeader(409)
+					return
+				}
+				next := r.PostFormValue("enabled") == "true"
+				key := r.PostFormValue("action")
+				if key == canvasACPWrite && next && !sharingPreference(canvasACP) {
+					w.WriteHeader(409)
+					return
+				}
+				if key == canvasACP && !next {
+					if _, err := panelSwitch(canvasACPWrite, &next); err != nil {
+						w.WriteHeader(500)
+						return
+					}
+				}
+				prompt := key == "canvas-consent"
+				if prompt {
+					if !canvasConsentPending() || !sharingPreference("canvas-allowed") {
+						http.Redirect(w, r, path, http.StatusSeeOther)
+						return
+					}
+					key = canvasExtra
+					next = next && r.PostFormValue("choice") == "allow"
+				}
+				if _, err := panelSwitch(key, &next); err != nil {
+					http.Error(w, panelText(language, "无法保存设置"), 500)
+					return
+				}
+				revision++
+				if prompt {
+					http.Redirect(w, r, path, http.StatusSeeOther)
+					return
+				}
+				http.Redirect(w, r, path+"?page=settings#connection", http.StatusSeeOther)
+				return
+			case "temporary-mapping", "initial-mapping":
+				name := r.PostFormValue("action")
 				if cloud == nil || !cloud.Allowed {
 					http.Error(w, "请先开启共享。", 409)
 					return
 				}
 				next := r.PostFormValue("enabled") == "true"
-				_, err := panelSwitch("temporary-mapping", &next)
+				if name == "initial-mapping" && !temporaryMapping {
+					w.WriteHeader(409)
+					return
+				}
+				_, err := panelSwitch(name, &next)
 				if err == nil || !next {
-					temporaryMapping = next
-					peer.SetMappingAllowed(next)
+					if name == "initial-mapping" {
+						initialMapping = next
+					} else {
+						temporaryMapping = next
+						peer.SetMappingAllowed(next)
+						initialMapping = next && sharingPreference("initial-mapping")
+					}
+					peer.SetInitialMappingAllowed(initialMapping)
 					revision++
 				}
 				if err != nil {
@@ -362,6 +415,27 @@ func localPanel(cloud *profile, h *host) (string, error) {
 				}
 				revision++
 				http.Redirect(w, r, path+"?page=settings#connection", http.StatusSeeOther)
+				return
+			case "pilot":
+				if err := h.sky.pilot.configure(cloud, r); err != nil {
+					http.Error(w, err.Error(), 400)
+					return
+				}
+				if r.PostFormValue("pilotAction") == "testLive" {
+					w.WriteHeader(204)
+					return
+				}
+				revision++
+				http.Redirect(w, r, path+"?page=settings#voice", http.StatusSeeOther)
+				return
+			case "sky-audio":
+				if cloud == nil || !cloud.Allowed {
+					http.Error(w, "请先允许远程连接。", 409)
+					return
+				}
+				h.sky.set(r.PostFormValue("enabled") == "true")
+				revision++
+				http.Redirect(w, r, path+"?page=settings#voice", http.StatusSeeOther)
 				return
 			case "privacy":
 				if cloud == nil {
@@ -445,9 +519,20 @@ func localPanel(cloud *profile, h *host) (string, error) {
 				wake <- wakeMode
 				apply(nil)
 				problem = ""
+			case "lid":
+				n, err := strconv.Atoi(r.PostFormValue("lid"))
+				if cloud == nil || err != nil || n != 0 && (!lidDuration(n) || r.PostFormValue("confirmed") != "yes") {
+					w.WriteHeader(400)
+					return
+				}
+				if (n == 0 && !restoreLid(true)) || (n != 0 && !beginLid(n)) {
+					http.Error(w, "请确认已接电，并检查 Windows 电源计划中的合盖动作。", 409)
+					return
+				}
+				revision++
 			case "wake":
 				m := r.PostFormValue("mode")
-				if cloud == nil || (m != "system" && m != "ac" && m != "always") {
+				if cloud == nil || (m != "system" && m != "ac" && m != "online" && m != "always") {
 					w.WriteHeader(400)
 					return
 				}
@@ -541,7 +626,7 @@ func localPanel(cloud *profile, h *host) (string, error) {
 			if r.PostFormValue("action") == "invite" {
 				dest += "?page=code"
 			}
-			if r.PostFormValue("action") == "wake" || r.PostFormValue("action") == "language" {
+			if r.PostFormValue("action") == "lid" || r.PostFormValue("action") == "wake" || r.PostFormValue("action") == "language" {
 				dest += "?page=settings"
 			}
 			http.Redirect(w, r, dest, http.StatusSeeOther)
@@ -580,19 +665,21 @@ func localPanel(cloud *profile, h *host) (string, error) {
 		label, tone := presence()
 		var out bytes.Buffer
 		err := tmpl.Execute(&out, struct {
-			Status, Tone                                                       string
-			Language                                                           string
-			Languages                                                          []struct{ Code, Name string }
-			View                                                               string
-			Card                                                               *card
-			Mark, Wordmark, User, Ocean, Script, Error, Computer, CodeID, Wake string
-			Revision                                                           int
-			Privacy                                                            privacySettings
-			ExitKeys                                                           []string
-			TemporaryMapping, Allowed, Animation, KeepRunning, AutoStart       bool
-			Version                                                            string
+			Status, Tone                                                                                                                                                                            string
+			Language                                                                                                                                                                                string
+			Languages                                                                                                                                                                               []struct{ Code, Name string }
+			View                                                                                                                                                                                    string
+			Card                                                                                                                                                                                    *card
+			Mark, Wordmark, User, Ocean, Script, Error, Computer, CodeID, Wake                                                                                                                      string
+			Revision                                                                                                                                                                                int
+			Privacy                                                                                                                                                                                 privacySettings
+			ExitKeys                                                                                                                                                                                []string
+			CanvasAllowed, CanvasExtra, CanvasClaude, CanvasHistory, CanvasACP, CanvasACPWrite, AskCanvas, SkyAllowed, TemporaryMapping, InitialMapping, Allowed, Animation, KeepRunning, AutoStart bool
+			Version                                                                                                                                                                                 string
+			Lid                                                                                                                                                                                     string
+			Pilot                                                                                                                                                                                   pilotView
 		}{
-			panelText(language, label), tone, language, panelLanguages, view, selected, base64.StdEncoding.EncodeToString(brandMark), base64.StdEncoding.EncodeToString(wordmark), user, path + "/ocean", path + "/watch.js", problem, h.name, codeID, wakeMode, revision, h.privacySettings(), privacyExitKeys, temporaryMapping, allowed, animation, keepRunning, view == "settings" && autoStartEnabled(), localReleaseLabel(),
+			panelText(language, label), tone, language, panelLanguages, view, selected, base64.StdEncoding.EncodeToString(brandMark), base64.StdEncoding.EncodeToString(wordmark), user, path + "/ocean", path + "/watch.js", problem, h.name, codeID, wakeMode, revision, h.privacySettings(), privacyExitKeys, sharingPreference("canvas-allowed"), sharingPreference(canvasExtra), sharingPreference(canvasClaude), sharingPreference(canvasHistory), sharingPreference(canvasACP), sharingPreference(canvasACPWrite), allowed && view == "" && canvasConsentPending(), h.sky.enabled(), temporaryMapping, initialMapping, allowed, animation, keepRunning, view == "settings" && autoStartEnabled(), localReleaseLabel(), activeLidLabel(view), h.sky.pilot.view(cloud),
 		})
 		if err != nil {
 			http.Error(w, "无法显示 Sharkode 界面，请关闭并重新打开应用。", 500)
@@ -646,6 +733,8 @@ func main() {
 		return
 	}
 	defer release()
+
+	defer restoreLid(true)
 	h := newHost(device)
 	cloud, err := readProfile()
 	if err != nil {
@@ -660,4 +749,20 @@ func main() {
 	if err := runDesktopWindow(panel); err != nil {
 		showStartupError(err)
 	}
+}
+
+func activeLidLabel(view string) string {
+	if view != "settings" {
+		return ""
+	}
+	lidMu.Lock()
+	defer lidMu.Unlock()
+	if l, e := currentLease(); e == nil {
+		return "至 " + l.Until.Format("15:04")
+	}
+	code, _ := lidPlan("", -1, -1)
+	if code < 0 || code > 3 {
+		return ""
+	}
+	return []string{"不采取任何操作", "睡眠", "休眠", "关机"}[code]
 }

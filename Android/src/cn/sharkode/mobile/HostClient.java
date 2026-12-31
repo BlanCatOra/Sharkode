@@ -18,8 +18,33 @@ final class HostClient {
     static final class InvalidCode extends IOException{
         InvalidCode(){super("验证码错误或已过期，请重新输入或获取新验证码");}
     }
+    private static final class SignalClock {
+        final long epoch, tick;
+        SignalClock(long date){epoch=date;tick=android.os.SystemClock.elapsedRealtime();}
+        long now(){return epoch+(android.os.SystemClock.elapsedRealtime()-tick);}
+    }
+    private static volatile SignalClock clock;
+    private static double signalNow(){
+        SignalClock sample=clock;
+        if(sample==null || android.os.SystemClock.elapsedRealtime()-sample.tick>=300000){
+            HttpURLConnection health=null;
+            try{
+                health=(HttpURLConnection)new URL("https://gateway.example.invalid/health").openConnection();
+                health.setInstanceFollowRedirects(false);
+                health.setUseCaches(false);
+                health.setConnectTimeout(1500);
+                health.setReadTimeout(1500);
+                if(health.getResponseCode()==204 && health.getDate()>0){
+                    sample=new SignalClock(health.getDate());
+                    clock=sample;
+                }
+            }catch(IOException ignored){}finally{if(health!=null)health.disconnect();}
+        }
+        return (sample==null?System.currentTimeMillis():sample.now())/1000.0;
+    }
     static volatile String routeClient="";
     private String token="", device="";
+    volatile DirectAddressSettings.Target directTarget;
     private byte[] secret;
     volatile peer.Link rpcLink;
     static final class RelayDenied extends IOException {
@@ -34,26 +59,33 @@ final class HostClient {
         AccessDenied(int status){super(status==401?"登录已过期，请在设置中退出并重新登录":"电脑未授权，点此管理设备或重新扫码");this.status=status;}
     }
     static final class Rejected extends IOException { Rejected(String message){super(message);} }
+    volatile String privateRoute="off";
+    boolean allowOfficial(){return privateRoute.equals("off")||privateRoute.endsWith("+official");}
+    JSONObject relayConfig(String op,JSONObject body)throws Exception{
+        return post("private-relay/"+device.toLowerCase(java.util.Locale.ROOT)+"/"+op,body);
+    }
     String deviceId(){return device;}
     String voiceToken(){return token;}
     JSONObject session(String email,String computer,String target)throws Exception {
-        return new JSONObject().put("email",email).put("computer",computer).put("target",target).put("token",token).put("device",device).put("secret",secret==null?"":Base64.encodeToString(secret,2));
+        DirectAddressSettings.Target hint=directTarget;
+        return new JSONObject().put("directAddress",hint==null?"":hint.address).put("directPort",hint==null?0:hint.port).put("email",email).put("computer",computer).put("target",target).put("token",token).put("device",device).put("secret",secret==null?"":Base64.encodeToString(secret,2));
     }
-    void restore(JSONObject state)throws Exception {token=state.getString("token");device=state.optString("device");secret=device.isEmpty()?null:Base64.decode(state.getString("secret"),0);}
+    void restore(JSONObject state)throws Exception {token=state.getString("token");device=state.optString("device");directTarget=DirectAddressSettings.read(state);secret=device.isEmpty()?null:Base64.decode(state.getString("secret"),0);}
     JSONObject post(String path,JSONObject body)throws Exception{return post(path,body,false);}
-    private JSONObject post(String path,JSONObject body,boolean file)throws Exception{return post(path,body,file,null,null,null);}
-    private JSONObject post(String path,JSONObject body,boolean file,String route,PreviewRequest preview,String pictureKind)throws Exception{
+    private JSONObject post(String path,JSONObject body,boolean file)throws Exception{return post(path,body,file,null,null,null,false,false);}
+    private JSONObject post(String path,JSONObject body,boolean file,String route,PreviewRequest preview,String pictureKind,boolean renew,boolean candidates)throws Exception{
         HttpURLConnection c=(HttpURLConnection)new URL("https://gateway.example.invalid/v1/"+path).openConnection();
         try{
             if(preview!=null)preview.attach(c);
             // Only the authenticated lease uses the direct metering lane.
             // Never let one signalling timeout outlive the entire lease.
             boolean lease="direct".equals(route);
-            c.setConnectTimeout(lease?1400:10000);
-            c.setReadTimeout(lease?2200:18000);
+            c.setConnectTimeout(candidates?1100:lease?1400:renew?1000:10000);
+            c.setReadTimeout(candidates?1600:lease?2200:renew?1800:18000);
             c.setInstanceFollowRedirects(false);
             c.setRequestMethod("POST");c.setDoOutput(true);c.setRequestProperty("Content-Type","application/json");
-            if(path.endsWith("/call")&&!routeClient.isEmpty())c.setRequestProperty("X-Sharkode-Client",routeClient);
+            if(path.endsWith("/ticket")){c.setConnectTimeout(1200);c.setReadTimeout(2000);}
+            if((path.endsWith("/call")||path.startsWith("private-relay/"))&&!routeClient.isEmpty())c.setRequestProperty("X-Sharkode-Client",routeClient);
             if(pictureKind!=null)c.setRequestProperty("X-Sharkode-Picture",pictureKind);
             if(route!=null)c.setRequestProperty("X-Sharkode-Video",route);
             if(file)c.setRequestProperty("X-Sharkode-Traffic","attachment");
@@ -61,6 +93,11 @@ final class HostClient {
             if(!token.isEmpty())c.setRequestProperty("Authorization","Bearer "+token);
             try(OutputStream o=c.getOutputStream()){o.write(body.toString().getBytes(UTF_8));}
             int status=c.getResponseCode();
+            if(path.endsWith("/call")){
+                String hint=c.getHeaderField("X-Sharkode-Private");
+                if(hint!=null&&hint.matches("off|only|(auto|first)([+]official)?"))privateRoute=hint;
+            }
+            if(status/100==2 && c.getDate()>0)clock=new SignalClock(c.getDate());
             if(status/100!=2&&("email/finish".equals(path)||"email/code".equals(path))){
                 String reason=null;
                 if(c.getErrorStream()!=null){
@@ -103,7 +140,7 @@ final class HostClient {
             String claim=u.getQueryParameter("claim");
             if(claim!=null)post("enroll/claim",new JSONObject().put("device",target).put("secret",claim));
             else if(!"active".equals(post("commerce/binding-state",new JSONObject().put("device",target)).optString("state")))throw new IOException("绑定码已失效，请在电脑端刷新后重试");
-            rpcLink=null;secret=key;device=target;return new JSONObject();
+            rpcLink=null;secret=key;directTarget=null;device=target;return new JSONObject();
         }
         if(!op.equals("remote")||secret==null)throw new IOException("请先绑定电脑");
         peer.Link direct=rpcLink;
@@ -128,7 +165,8 @@ final class HostClient {
         SecretKeySpec key=new SecretKeySpec(secret,"AES");
         cipher.init(Cipher.ENCRYPT_MODE,key);
         cipher.updateAAD((device+"/"+id+"/call").getBytes(UTF_8));
-        JSONObject call=new JSONObject().put("request",data).put("expires",System.currentTimeMillis()/1000.0+15);
+        JSONObject call=new JSONObject().put("request",data).put("expires",signalNow()+15);
+        if(data.has("stillDigest"))call.put("stillDigest",data.remove("stillDigest"));
         if(data.has("videoWindow")){
             call.put("relayAfter",data.remove("relayAfter"));
             call.put("relayQuality",data.remove("relayQuality"));
@@ -137,7 +175,9 @@ final class HostClient {
         byte[] joined=Arrays.copyOf(iv,iv.length+enc.length);System.arraycopy(enc,0,joined,iv.length,enc.length);
         // Swift serializes UUIDs uppercase. Legacy gateways match the wire ID exactly.
         // AES-GCM associated data above and below must continue to use lowercase.
-        JSONObject reply=post("devices/"+device+"/call",new JSONObject().put("id",id.toUpperCase(Locale.ROOT)).put("data",Base64.encodeToString(joined,2)),data.has("attachment"),data.has("peerLease")?"direct":data.has("videoWindow")||data.has("window")||data.has("screen")?"relay":null,preview,data.has("videoWindow")?"pull":data.has("screen")||data.has("window")?"still":null);
+        JSONObject privacy=data.optJSONObject("privacyScreen");
+        boolean renew=privacy!=null&&"renew".equals(privacy.optString("_2"));
+        JSONObject reply=post("devices/"+device+"/call",new JSONObject().put("id",id.toUpperCase(Locale.ROOT)).put("data",Base64.encodeToString(joined,2)),data.has("attachment"),data.has("peerLease")?"direct":data.has("videoWindow")||data.has("window")||data.has("screen")?"relay":null,preview,data.has("videoWindow")?"pull":data.has("screen")||data.has("window")?"still":null,renew,data.has("peerCandidates"));
         if(!id.equalsIgnoreCase(reply.getString("id")))throw new IOException("回执不匹配");
         byte[] raw=Base64.decode(reply.getString("data"),0);
         cipher.init(Cipher.DECRYPT_MODE,key,new GCMParameterSpec(128,raw,0,12));cipher.updateAAD((device+"/"+id+"/reply").getBytes(UTF_8));

@@ -8,6 +8,9 @@ import (
 	"github.com/pion/rtcp"
 )
 
+const gapRepairBudget = 60 * time.Millisecond
+const videoRepairPackets = 256
+
 // A quiet desktop may send no more packets after losing the end of a frame.
 // A sequence gap deserves early feedback, but a missing marker alone might
 // simply be a large paced IDR. Give that case a longer *inactivity* budget.
@@ -16,6 +19,7 @@ type pictureWatch struct {
 	link          *Link
 	mu            sync.Mutex
 	timer         *time.Timer
+	refreshTimer  *time.Timer
 	due           time.Time
 	gap           bool
 	nackSupported bool
@@ -81,7 +85,7 @@ func (w *pictureWatch) observe(order *videoPacketOrder, partial bool, missing []
 	w.missing = nil
 	delay := 160 * time.Millisecond
 	if gap {
-		delay = 60 * time.Millisecond
+		delay = gapRepairBudget
 		if len(missing) > 0 {
 			w.fallback = now.Add(delay)
 			w.missing = missing
@@ -104,7 +108,62 @@ func (w *pictureWatch) observe(order *videoPacketOrder, partial bool, missing []
 	}
 }
 
+// Packet completeness alone does not restore the decoder reference chain.
+// Keep one independent refresh timer until a keyframe actually enters the queue.
+func (w *pictureWatch) lostSync() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.refreshTimer != nil {
+		return
+	}
+	w.retryRefresh(0)
+}
+func (w *pictureWatch) retryRefresh(delay time.Duration) {
+	var t *time.Timer
+	t = time.AfterFunc(delay, func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.refreshTimer != t {
+			return
+		}
+		select {
+		case <-w.link.done:
+			w.refreshTimer = nil
+			return
+		default:
+		}
+		if w.link.CaptureFailed() {
+			w.refreshTimer = nil
+			return
+		}
+		if age := w.link.ago(&w.link.wire.lastRefresh); age >= 0 && age < 250 {
+			t.Reset(time.Duration(250-age) * time.Millisecond)
+			return
+		}
+		w.mu.Unlock()
+		sent := w.link.RequestRefresh()
+		w.mu.Lock()
+		if w.refreshTimer != t {
+			return
+		}
+		if sent {
+			t.Reset(time.Second)
+		} else {
+			t.Reset(250 * time.Millisecond)
+		}
+	})
+	w.refreshTimer = t
+}
+func (w *pictureWatch) recovered() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.refreshTimer != nil {
+		w.refreshTimer.Stop()
+		w.refreshTimer = nil
+	}
+}
 func (w *pictureWatch) stop() {
+	w.recovered()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.stopLocked()

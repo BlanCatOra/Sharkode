@@ -10,7 +10,15 @@ const micLabel = "sharkode-mic-pcm16-v1"
 
 // Ordered with bounded retransmission lifetime. Never block clicks on audio.
 func (p *Link) OpenMic() error {
-	life := uint16(90)
+	return p.openMicWithLifetime(90)
+}
+
+// OpenVoiceMic serves the shared iPhone voice picker. Audio must survive a
+// short retransmission while Pilot is listening. Keep the channel ordered.
+func (p *Link) OpenVoiceMic() error {
+	return p.openMicWithLifetime(850)
+}
+func (p *Link) openMicWithLifetime(life uint16) error {
 	d, e := p.pc.CreateDataChannel(micLabel, &w.DataChannelInit{MaxPacketLifeTime: &life})
 	if e == nil {
 		p.attach(d)
@@ -26,7 +34,18 @@ func (p *Link) SendMic(b []byte) error {
 	p.mu.Lock()
 	d := p.mic
 	p.mu.Unlock()
-	if len(b) == 0 || len(b) > 700 || d == nil || d.BufferedAmount() > 3200 {
+	if len(b) == 0 || len(b) > 700 || d == nil {
+		return errors.New("microphone unavailable")
+	}
+	// Keep live Skydive latency low. Numbered speech can queue for a short
+	// burst, with headroom reserved for end, cancel, and acknowledgements.
+	limit := uint64(3200)
+	if b[0] == 28 && len(b) == 661 {
+		limit = 24 * 1024
+	} else if len(b) <= 33 {
+		limit = 28 * 1024
+	}
+	if d.BufferedAmount() > limit {
 		return errors.New("microphone unavailable")
 	}
 	return d.Send(b)

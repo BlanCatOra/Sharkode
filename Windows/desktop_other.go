@@ -2,7 +2,10 @@
 
 package main
 
-import "os"
+import (
+	"os"
+	"sharkode/peer"
+)
 
 func platformDesktop() desktop { return nil }
 
@@ -29,3 +32,10 @@ const stagingPrefix = ".sharkode-update-"
 
 func startUpdate(string, []byte, string) error { return os.ErrInvalid }
 func applyStagedUpdate() error                 { return os.ErrInvalid }
+
+func lidPlan(string, int, int) (int, string) { return -1, "" }
+func lidAC() bool                            { return false }
+
+func (s *peerSession) systemAudio(_ *host, _ *peer.Link) {}
+
+func openSky(bool) (skyOutput, byte) { return nil, 7 }

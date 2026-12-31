@@ -11,8 +11,13 @@ final class WindowsPreview {
     boolean windows(){return windows;}
     boolean canConnect(){return windows&&peer;}
     boolean usePush(boolean advertised){return advertised&&!stillOnly;}
-    boolean retryStill(boolean wasPushing){
-        if(!canConnect()||!wasPushing||stillOnly)return false;
+    private boolean captureFallback;
+    boolean captureFallback(){return captureFallback;}
+    boolean needsSnapshot(){return windows||stillOnly;}
+    void receivedFrame(){captureFallback=false;}
+    boolean retryStill(boolean wasPushing, boolean capture){
+        if((!canConnect()&&!capture)||!wasPushing||stillOnly)return false;
+        captureFallback=capture;
         stillOnly=true;
         return true;
     }

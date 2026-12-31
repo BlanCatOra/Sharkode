@@ -33,6 +33,8 @@ func newActiveTCPConn(
 		writeBuffer: packetio.NewBuffer(),
 	}
 
+	a.readBuffer.SetLimitSize(1 << 20)
+	a.writeBuffer.SetLimitSize(256 << 10)
 	laddr, err := getTCPAddrOnInterface(localAddress)
 	if err != nil {
 		a.closed.Store(true)
@@ -43,11 +45,10 @@ func newActiveTCPConn(
 	a.localAddr.Store(laddr)
 
 	go func() {
-		defer func() {
-			a.closed.Store(true)
-		}()
+		// Release a blocked read even if dialing or the write loop fails.
+		defer a.Close() //nolint:errcheck
 
-		dialer := &net.Dialer{
+		dialer := &net.Dialer{Timeout: 3 * time.Second,
 			LocalAddr: laddr,
 		}
 		conn, err := dialer.DialContext(ctx, "tcp", remoteAddress.String())
@@ -57,9 +58,14 @@ func newActiveTCPConn(
 			return
 		}
 		a.conn.Store(conn)
+		if a.closed.Load() {
+			_ = conn.Close()
+			return
+		}
 		a.remoteAddr.Store(conn.RemoteAddr())
 
 		go func() {
+			defer a.Close() //nolint:errcheck
 			buff := make([]byte, receiveMTU)
 
 			for !a.closed.Load() {
@@ -95,9 +101,6 @@ func newActiveTCPConn(
 			}
 		}
 
-		if err := conn.Close(); err != nil {
-			log.Infof("Failed to close connection: %s", err)
-		}
 	}()
 
 	return a

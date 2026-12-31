@@ -1,6 +1,7 @@
 package peer
 
 import (
+	"github.com/pion/stun/v4"
 	w "github.com/pion/webrtc/v4"
 	"strings"
 	"testing"
@@ -13,14 +14,18 @@ func TestInitialSTUNPolicy(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := !full && (endpoint == "stun:gateway.example.invalid:443" || endpoint == "stun:192.0.2.45:443")
+			want := (endpoint == "stun:gateway.example.invalid:443" || endpoint == "stun:192.0.2.45:443")
 			for _, server := range discoveryServers("stun:gateway.example.invalid:443", true) {
-				uri := server.URLs[0]
-				if link.network.ShortSTUNRetry(uri) != (want && uri == endpoint) {
+				parsed, e := stun.ParseURI(server.URLs[0])
+				if e != nil {
+					t.Fatal(e)
+				}
+				uri := parsed.String()
+				if link.network.ShortSTUNRetry(uri) != (want && (uri == endpoint || uri == "stun:"+primaryIPv6)) {
 					t.Errorf("endpoint=%s full=%t unexpected policy for %s", endpoint, full, uri)
 				}
 			}
-			if link.network.ShortSTUNRetry(endpoint) != want {
+			if link.network.ShortSTUNRetry(endpoint) != want || link.network.PaceInitialChecks() != builtInPrimary(endpoint) {
 				t.Errorf("endpoint=%s full=%t unexpected primary policy", endpoint, full)
 			}
 			link.Close()
@@ -98,5 +103,33 @@ func TestRetryCompatibility(t *testing.T) {
 				t.Fatal("no data")
 			}
 		})
+	}
+}
+
+func TestPublicMappingEvidence(t *testing.T) {
+	for addr, want := range map[string]bool{"10.0.0.1": false, "100.64.0.5": false, "100.127.255.255": false, "198.19.255.254": false, "198.51.100.2": true} {
+		c := &w.ICECandidate{Typ: w.ICECandidateTypeSrflx, Address: addr}
+		summary := summarize("a=candidate:1 1 udp 1 " + addr + " 45000 typ srflx")
+		if !summary.v4 || summary.mapped4 != want || usableMapping(c) != want {
+			t.Fatal(addr, summary)
+		}
+	}
+}
+
+func TestFirstMobileDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		scope, preference string
+		servers           int
+	}{
+		{"pdp_ip0", "auto", 4}, {"=rmnet_data0", "auto", 4}, {"", "auto", 3}, {"en", "auto", 3}, {"=rmnet_data0", "tailscale", 3},
+	} {
+		p, err := NewViewerLink("stun:"+primaryDNS, tc.scope, tc.preference, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer p.Close()
+		if got := len(p.pc.GetConfiguration().ICEServers); got != tc.servers || p.thorough || p.network.tcp != nil {
+			t.Fatal(tc, got)
+		}
 	}
 }
