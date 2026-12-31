@@ -54,7 +54,7 @@
 
 ## 2026-12-19 · 社区贡献者
 
-- README 新增中英文贡献者列表，链接到 BlanCat 的 Android 内置 Tailscale 实验分支（#2）和山川的协作模板（#57）。主线不包含内置 Tailscale。
+- README 新增中英文贡献者列表，链接到 BlanCat 的 Android 内置 Tailscale 实验分支（#2）和山川的协作模板（#57）。主线不包含 Android 内置 Tailscale；iOS 内置 Tailscale 已包含在主线。
 
 ## 2026-12-19 · 贡献模板
 
